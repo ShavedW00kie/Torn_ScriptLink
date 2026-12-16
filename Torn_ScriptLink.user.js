@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn ScriptLink
 // @namespace    https://github.com/ShavedW00kie/
-// @version      1.0.6
-// @description  Coordinate Torn script lists, faction packages and device status through Google Sheets, with sanitized JSON backups.
+// @version      1.0.7
+// @description  Manage Torn script lists, packages and device status with optional Google Sheets sync and W00kie Command Deck settings.
 // @author       ShavedW00kie (Torn: ThaWookie [2954173] )
 // @license      BSD-3-Clause
 // @match        https://www.torn.com/*
@@ -15,6 +15,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @grant        GM.xmlHttpRequest
@@ -23,12 +24,49 @@
 // @connect      script.googleusercontent.com
 // ==/UserScript==
 
+/*
+BSD 3-Clause License
+
+Copyright (c) 2026 ShavedW00kie
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+
 
 (function (GM_info) {
     "use strict";
-if (window.top!==window.self || !/^https:\/\/(www\.)?torn\.com$/.test(location.origin) || !(true)) return;
-    if (window.top !== window.self) return;
-/* Torn ScriptLink shared validation, import, export and merge logic. BSD-3-Clause. */
+    if (window.top !== window.self || !/^https:\/\/(?:www\.)?torn\.com$/.test(location.origin)) return;
+    if (document.getElementById("torn-scriptlink") || document.querySelector('body > [data-wdc-client="link"]')) return;
+    /* Sources: W00kie Command Deck 1.0.0 | DeckClient 1.0.0 protocol 1 | Torn ScriptLink 1.0.6
+       Userscript Debugger 1.0.5 | Donation UI Module 1.4 (Deck inline tip)
+       Torn API Master Codex 1.0.1 | Torn API Usage Guide 1.0.1 | OpenAPI 6.24.1
+       Apps Script bridge 1.0.4 protocol 1 | all dependencies embedded locally */
+
+/* Torn ScriptLink client validation, import, export and merge logic. BSD-3-Clause. */
 function createScriptLinkCore() {
     "use strict";
     const categories = Object.freeze(["Mercantile", "Aggressive", "Crime", "Entertainment", "Management", "Training & Progression", "Travel", "Quality of Life", "Utilities & Development", "Uncategorized"]);
@@ -44,13 +82,15 @@ function createScriptLinkCore() {
         return s;
     }
     function scrub(value, limit = 500, secrets = []) {
-        let s = decode(typeof value === "string" ? value : "").slice(0, 20000);
+        // Keep enough lookahead for a credential crossing a display limit.
+        let s = decode(typeof value === "string" ? value.slice(0, 24000) : "");
         for (const secret of secrets) if (typeof secret === "string" && secret.length >= 8) s = s.split(secret).join("[REDACTED]");
         s = s.replace(/[\u0000-\u001f\u007f]/g, " ")
+            .replace(/(?:slk_[a-f0-9]{64}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gi, "[REDACTED]")
             .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, "[REDACTED]")
             .replace(/\b(?:api[_ -]?key|customApiKey|access[_ -]?token|refresh[_ -]?token|write[_ -]?token|token|secret|password|authorization|cookie)\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "[REDACTED]")
-            .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|slk_[a-f0-9]{64}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, "[REDACTED]")
-            .replace(/\b[A-Za-z0-9]{16}\b/g, "[REDACTED]");
+            .replace(/\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, "[REDACTED]")
+            .replace(/(^|[^A-Za-z0-9])[A-Za-z0-9]{16}(?![A-Za-z0-9])/g, "$1[REDACTED]");
         return s.trim().slice(0, limit);
     }
     function publicUrl(value, secrets = []) {
@@ -97,6 +137,7 @@ function createScriptLinkCore() {
         };
         if (!r.name) throw new Error("Every script needs a name.");
         const identity = r.namespace ? r.namespace + "\n" + r.name : r.sourceUrl || r.downloadUrl || r.name;
+        if (raw.id != null && typeof raw.id !== "string") throw Error("Invalid script identity.");
         r.id = /^sl-[a-f0-9]{32}$/.test(raw.id || "") ? raw.id : stableId(identity);
         return r;
     }
@@ -113,16 +154,20 @@ function createScriptLinkCore() {
         if (!Array.isArray(raw) || raw.length > maxScripts) throw new Error("Invalid device status list.");
         const seen = new Set();
         return raw.map(r => {
-            if (!r || !/^sl-[a-f0-9]{32}$/.test(r.id || "") || seen.has(r.id)) throw new Error("Invalid device status identity.");
+            if (!r || typeof r.id !== "string" || !/^sl-[a-f0-9]{32}$/.test(r.id || "") || seen.has(r.id)) throw new Error("Invalid device status identity.");
             seen.add(r.id);
-            return { id: r.id, status: statuses.includes(r.status) ? r.status : "Unknown", version: scrub(r.version, 40, secrets), checkedAt: /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(r.checkedAt || "") ? r.checkedAt.slice(0, 30) : "" };
+            return { id: r.id, status: statuses.includes(r.status) ? r.status : "Unknown", version: scrub(r.version, 40, secrets), checkedAt: typeof r.checkedAt === "string" && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(r.checkedAt || "") ? r.checkedAt.slice(0, 30) : "" };
         }).sort((a, b) => a.id.localeCompare(b.id));
     }
     function meta(source) {
-        const block = String(source || "").slice(0, 100000).match(/\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/);
-        if (!block) return null;
+        const prefix = String(source || "").slice(0, 100000);
+        const start = /\/\/\s*==UserScript==/.exec(prefix);
+        if (!start) return null;
+        const text = prefix.slice(start.index + start[0].length);
+        const end = /\/\/\s*==\/UserScript==/.exec(text);
+        if (!end) return null;
         const result = Object.create(null);
-        for (const line of block[1].split(/\r?\n/)) {
+        for (const line of text.slice(0,end.index).split(/\r?\n/)) {
             const m = line.match(/^\s*\/\/\s*@([\w:-]+)\s+(.+?)\s*$/);
             if (m) (result[m[1]] || (result[m[1]] = [])).push(m[2]);
         }
@@ -166,7 +211,11 @@ function createScriptLinkCore() {
     }
     function dedupe(list) {
         const result = [];
-        for (const r of list) if (!result.some(x => identityEqual(x, r))) result.push(r);
+        for (const r of list) {
+            if (result.some(x => identityEqual(x, r))) continue;
+            if (result.length >= maxScripts) throw Error("A list must contain at most 300 scripts.");
+            result.push(r);
+        }
         return records(result);
     }
     const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -187,38 +236,6 @@ function createScriptLinkCore() {
         return { format: "torn-scriptlink", schemaVersion: 1, scope: "torn", packageName: scrub(packageName, 100, secrets), exportedAt: new Date().toISOString(), scripts: records(list, secrets) };
     }
     return Object.freeze({ categories, platforms, statuses, maxScripts, own, scrub, publicUrl, sourceCanonical, stableId, record, records, deviceStates, meta, tornMatch, fromSource, importText, identityEqual, dedupe, equal, merge, manifest });
-}
-
-
-    const Core = createScriptLinkCore();
-    const APP_VERSION = "1.0.6";
-    const MyDebug = initializeModularDebugger(GM_info.script.name);
-/* W00kie Command Deck 1.0.0 | Client 1.0.0 | Debugger 1.0.5 | Donation UI 1.4 (inline tip) | API Master Codex 1.0.1 | Usage Guide 1.0.1 | OpenAPI 6.24.1 */
-/* Local lifecycle for the host. Only public capabilities cross the DOM. */
-let wd=null, wdShared=false, wdSlot=null, wdTip=null;
-function wdLocal(target) {
-    if (target) wdSlot = target;
-    if (wdShared || !wdSlot) {wdTip?.remove();return;}
-    if (!wdTip) wdTip = deckSupport('link');
-    if (wdTip.parentNode!==wdSlot) wdSlot.append(wdTip);
-    return wdTip;
-}
-function wdJoin(render, info, change) {
-    if(wd){wd.refresh();return;}
-    wd=createDeckClient('link', MyDebug, render, joined=>{
-        wdShared=joined;wdLocal();change?.(joined);
-    },info);
-}
-function wdRemove(){
-    wd?.destroy();wd=null;wdShared=false;wdTip?.remove();wdSlot=null;
-}
-function wdReport(ok) {
-    if(!wd?.mounted)return;
-    const msg=document.querySelector('#wdc-host .wdc-status');
-    if(msg){msg.textContent=ok?'Settings saved':'Could not save. Check storage.';msg.classList.toggle('wdc-warn',!ok);}
-}
-function wdActive(){
-    return !document.hidden && (typeof document.hasFocus!=='function'||document.hasFocus());
 }
 
 /* W00kie Command Deck client 1.0.0 | BSD-3-Clause | ShavedW00kie
@@ -402,93 +419,173 @@ tipLink.textContent =
     tipLink.style.cssText='display:inline-flex;align-items:center;min-height:36px;color:#a4f1f2;background:#12303a;border:1px solid #366675;border-radius:7px;padding:5px 10px;font:600 13px system-ui;text-decoration:none';
     return tipLink;
 }
-// Local entry. Never populate a DOM input with a stored credential.
-const wdSecrets = new WeakMap();
-function wdProtect(input,label='API key') {
-    if(!input || wdSecrets.has(input)) return;
-    input.value='';
-    const shell=document.createElement('span');
-    shell.style.cssText="display:inline-block;max-width:100%;min-width:120px;flex:1";
-    const root=shell.attachShadow({mode:'closed'});
-    const secret=document.createElement('input');
-    secret.type='password';secret.autocomplete='off';secret.spellcheck=false;
-    secret.placeholder=input.placeholder||label;
-    secret.setAttribute('aria-label',label);
-    if(input.maxLength>0)secret.maxLength=input.maxLength;
-    secret.style.cssText='box-sizing:border-box;display:block;width:100%;min-height:38px;padding:7px;border:1px solid #548496;border-radius:5px;background:#0d1923;color:white;font:16px system-ui';
-    for(const event of ['input','beforeinput','change','keydown','keyup','keypress','paste','copy','cut','compositionupdate','drop'])
-        secret.addEventListener(event,e=>e.stopPropagation());
-    input.hidden=true;input.style.setProperty('display','none','important');input.after(shell);
-    root.append(secret);wdSecrets.set(input,secret);
 
-}
-function wdField(input) {
-    const secret=wdSecrets.get(input);
-    if(!secret)throw new Error('Protected entry unavailable. Reopen settings.');
-    return secret;
-}
-function wdPrivateStore(){
-    return typeof PDA_storage==='undefined' && typeof PDA_httpGet!=='function' && !window.flutter_inappwebview &&
-        typeof GM_info!=='undefined' && /^(Tampermonkey|Violentmonkey|Greasemonkey)$/i.test(GM_info?.scriptHandler||'');
-}
-
+    const Core = createScriptLinkCore();
+    const APP_VERSION = "1.0.7";
+    const MyDebug = initializeModularDebugger(GM_info.script.name);
     const CACHE_KEY = "torn-scriptlink:data:v1", CONFIG_KEY = "torn-scriptlink:connection:v1";
-    const isPDA = typeof PDA_httpPost === "function" || /pda/i.test(GM_info.scriptHandler || "");
-    const nativeStorage = typeof PDA_storage !== "undefined" && typeof PDA_storage.get === "function" ? PDA_storage : null;
+    const nativeStorage = typeof PDA_storage !== "undefined" && PDA_storage &&
+        (typeof PDA_storage.get === "function" || typeof PDA_storage.getMany === "function") &&
+        (typeof PDA_storage.set === "function" || typeof PDA_storage.setMany === "function") ? PDA_storage : null;
+    const isPDA = !!nativeStorage || typeof PDA_httpPost === "function" || typeof PDA_httpGet === "function" ||
+        /pda/i.test(GM_info.scriptHandler || "") || (typeof window !== "undefined" && !!window.flutter_inappwebview);
     const gmRead = typeof GM_getValue === "function" ? (k, d) => Promise.resolve(GM_getValue(k, d)) : typeof GM !== "undefined" && typeof GM.getValue === "function" ? (k, d) => GM.getValue(k, d) : null;
     const gmWrite = typeof GM_setValue === "function" ? (k, v) => Promise.resolve(GM_setValue(k, v)) : typeof GM !== "undefined" && typeof GM.setValue === "function" ? (k, v) => GM.setValue(k, v) : null;
-    const privateStore = !!(gmRead && gmWrite && !isPDA && !nativeStorage && wdPrivateStore());
+    const useGM = !!(!nativeStorage && gmRead && gmWrite);
+    const privateStore = useGM && !isPDA && /^(Tampermonkey|Violentmonkey|Greasemonkey)$/i.test(GM_info.scriptHandler || "");
+    const storageName = nativeStorage ? "TornPDA native" : useGM ? "Script manager" : "Browser";
+    const emptyConfig = () => ({endpoint: "", credential: "", auto: true});
+    const storedConfig = value => ({...value, credential: privateStore ? value.credential : ""});
+    const credentialValid = value => typeof value === "string" && /^slk_[a-f0-9]{64}$/.test(value);
     const localAdapter = {
         async get(key, fallback) {
-            if (nativeStorage) return nativeStorage.get(key, fallback);
-            if (gmRead && gmWrite) return gmRead(key, fallback);
-            try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : fallback; } catch (_) { return fallback; }
+            try {
+                let value;
+                if (nativeStorage) value = typeof nativeStorage.get === "function"
+                    ? await nativeStorage.get(key, fallback) : (await nativeStorage.getMany([key]))[key] ?? fallback;
+                else if (useGM) value = await gmRead(key, fallback);
+                else {
+                    const s = localStorage.getItem(key);
+                    value = s === null ? fallback : JSON.parse(s);
+                }
+                if (value == null || value === false) throw Error();
+                return value;
+            } catch (_) { throw Error("Could not read saved data. Check storage access and keep your backup."); }
         },
         async set(key, value) {
-            if (nativeStorage) return nativeStorage.set(key, value);
-            if (gmRead && gmWrite) return gmWrite(key, value);
-            localStorage.setItem(key, JSON.stringify(value));
+            try {
+                let result;
+                if (nativeStorage) result = typeof nativeStorage.set === "function" ?
+                    await nativeStorage.set(key, value) : await nativeStorage.setMany({[key]:value});
+                else if (useGM) result = await gmWrite(key, value);
+                else localStorage.setItem(key, JSON.stringify(value));
+                if (result === false) throw Error();
+            } catch (error) {
+                throw Error(error?.code === "QuotaExceeded" || error?.name === "QuotaExceededError" ?
+                    "Storage is full. Free space or raise the storage quota before saving." :
+                    "Could not save. Check storage access and try again.");
+            }
         }
     };
+    async function initialValues() {
+        if (typeof nativeStorage?.getMany === "function") {
+            let values;
+            try { values = await nativeStorage.getMany([CONFIG_KEY,CACHE_KEY]); } catch (_) {}
+            if (!values || !Core.own(values, CACHE_KEY) || !Core.own(values, CONFIG_KEY)) throw Error("Native storage could not be read.");
+            return [values[CONFIG_KEY] ?? {}, values[CACHE_KEY] ?? blank()];
+        }
+        return Promise.all([localAdapter.get(CONFIG_KEY, {}), localAdapter.get(CACHE_KEY, blank())]);
+    }
     const blank = () => ({format: 1, scripts: [], baseScripts: [], states: [], baseStates: [], revision: 0, catalog: [], devices: [], conflicts: [], bound: "", lastSync: "", deviceId: ""});
-    let data = blank(), config = {endpoint: "", credential: "", auto: true}, root, panel, listArea, settingsArea, messageArea, nav, stats, support, searchInput, statusSelect;
-    let view = "All", search = "", packageFilter = "", statusFilter = "All statuses", showSettings = false, busy = false, syncTimer, retryAt = 0, failures = 0, pendingImport = [], editOriginal = null;
+    let data = blank(), config = emptyConfig(), root, panel, listArea, settingsArea, messageArea, nav, stats, searchInput, statusSelect;
+    let wd = null, localTip, settingsStatus, accessBadge, secretInput, settingsButton, urlInput, autoInput, listCount, clearFilters;
+    let storageReady = false, storageFailure = false, connectionChanged = false, disposed = false, abortRequest;
+    let pendingReload = false, syncDue = false, visibleLimit = 24, settingsHome, launch, frame = 0;
+    let profileEpoch = 0;
+    const dataListeners = [];
+    let view = "All", search = "", packageFilter = "", statusFilter = "All statuses", showSettings = false, busy = false, syncTimer, retryAt = 0, failures = 0, pendingImport = [];
     let localQueue = Promise.resolve(), actionIdle = Promise.resolve();
     const lockLocal = task => {
         const run = () => navigator.locks && navigator.locks.request ? navigator.locks.request("torn-scriptlink-v1", task) : task();
         const job = localQueue.then(run); localQueue = job.catch(() => {}); return job;
     };
     function normalizeCache(raw) {
-        if (!raw || raw.format !== 1) return blank();
-        return {...blank(), scripts: Core.records(raw.scripts || []), baseScripts: Core.records(raw.baseScripts || []), states: Core.deviceStates(raw.states || []), baseStates: Core.deviceStates(raw.baseStates || []),
+        if (!raw || raw.format !== 1 || !Array.isArray(raw.scripts) || !Array.isArray(raw.baseScripts) ||
+            !Number.isSafeInteger(raw.revision) || raw.revision < 0 ||
+            (raw.bound && typeof raw.bound !== "string") || (raw.revision && !raw.bound) ||
+            (raw.conflicts != null && (!Array.isArray(raw.conflicts) || raw.conflicts.length > 600)))
+            throw Error("Saved list is unreadable. Keep your backup and check the active profile.");
+        const conflicts = (raw.conflicts || []).map(c => {
+            if (!c || !["device","script","empty"].includes(c.kind)) throw Error("Saved conflicts need review.");
+            if (c.kind === "empty") return {id:"empty",kind:"empty"};
+            const clean = v => v == null ? null : c.kind === "device" ? Core.deviceStates([v])[0] : Core.record(v);
+            const row = {kind:c.kind, id:c.id, base:clean(c.base), local:clean(c.local), remote:clean(c.remote)};
+            if ((!row.local && !row.remote) || [row.local,row.remote,row.base].some(v => v && v.id !== c.id)) throw Error("Saved conflicts need review.");
+            return row;
+        });
+        return {...blank(), scripts: Core.records(raw.scripts), baseScripts: Core.records(raw.baseScripts), states: Core.deviceStates(raw.states ?? []), baseStates: Core.deviceStates(raw.baseStates ?? []),
             revision: Number.isSafeInteger(raw.revision) ? raw.revision : 0, catalog: cleanCatalog(raw.catalog || []), devices: cleanDevices(raw.devices || []),
-            conflicts: Array.isArray(raw.conflicts) ? raw.conflicts.slice(0, 600) : [], bound: typeof raw.bound === "string" ? raw.bound : "", lastSync: Core.scrub(raw.lastSync, 40), deviceId: typeof raw.deviceId === "string" ? raw.deviceId : ""};
+            conflicts, bound: typeof raw.bound === "string" ? raw.bound : "", lastSync: Core.scrub(raw.lastSync, 40), deviceId: typeof raw.deviceId === "string" ? raw.deviceId : ""};
     }
     function cleanCatalog(raw) {
         if (!Array.isArray(raw) || raw.length > 300) throw new Error("Invalid faction catalog.");
         return raw.map(r => ({...Core.record(r, [config.credential]), supported: r.supported === true, packages: Core.scrub(r.packages, 180, [config.credential]), reviewedAt: Core.scrub(r.reviewedAt, 60)}));
     }
     function cleanDevices(raw) {
-        if (!Array.isArray(raw) || raw.length > 10) throw new Error("Invalid device list.");
+        if (!Array.isArray(raw) || raw.length > 10 || raw.some(d=>!d || typeof d.id !== "string" || !Array.isArray(d.states))) throw new Error("Invalid device list.");
         return raw.map(d => ({id: String(d.id || "").slice(0, 80), label: Core.scrub(d.label, 80), platform: Core.platforms.includes(d.platform) ? d.platform : "Unknown", states: Core.deviceStates(d.states || [])}));
     }
     async function persist() { await localAdapter.set(CACHE_KEY, data); }
-    async function reload() { data = normalizeCache(await localAdapter.get(CACHE_KEY, blank())); }
-    async function change(mutator) {
-        await lockLocal(async () => { await reload(); mutator(); data.scripts = Core.records(data.scripts, [config.credential]); data.states = Core.deviceStates(data.states, [config.credential]); await persist(); });
+    async function reload() {
+        const missing = {missing:true};
+        const value = await localAdapter.get(CACHE_KEY, missing);
+        if (value?.missing === true && (data.bound || data.scripts.length || data.baseScripts.length))
+            throw Error("Your saved cache is missing. Back up this list before reloading.");
+        const next = normalizeCache(value?.missing === true ? blank() : value);
+        if (data.bound && data.bound !== next.bound) {
+            profileEpoch++;
+            staleConnection();
+            throw Error("The active profile changed. Reload ScriptLink.");
+        }
+        data = next;
+    }
+    async function change(mutator, resolving = false) {
+        if (storageFailure || connectionChanged) throw Error("Reload this profile before editing.");
+        const epoch = profileEpoch;
+        await lockLocal(async () => {
+            await reload();
+            if (epoch !== profileEpoch) throw Error("The profile changed. Reopen ScriptLink.");
+            if (connectionChanged) throw Error("Connection changed. Reload before editing.");
+            if (data.conflicts.length && !resolving) {renderList();throw Error("Choose which version to keep before editing the list.");}
+            const prior = data;
+            // Only these arrays are edited locally. Reuse immutable catalog,
+            // device and baseline rows, especially on lower-memory WebViews.
+            data = {...prior,scripts:prior.scripts.map(s=>({...s})),states:prior.states.map(s=>({...s})),conflicts:prior.conflicts.slice()};
+            try {
+                mutator();
+                data.scripts = Core.records(data.scripts, [config.credential]);
+                const ids = new Set(data.scripts.map(r => r.id));
+                data.states = Core.deviceStates(data.states.filter(r => ids.has(r.id)), [config.credential]);
+                await persist();
+            } catch (error) { data = prior; renderList(); throw error; }
+        });
         renderList(); scheduleSync();
     }
+    function updateAccess() {
+        if (accessBadge) {
+            accessBadge.textContent = connectionChanged ? "Reload needed" : config.credential ? (privateStore ? "Configured" : "Session only") : "Disconnected";
+            accessBadge.classList.toggle("sl-warn", !config.credential || connectionChanged);
+        }
+        wd?.refresh();
+    }
     function notify(text, error = false) {
-        if(wd?.mounted){const s=document.querySelector('#wdc-host .wdc-status');if(s){s.textContent=error?'Check ScriptLink connection':Core.scrub(text,90,[config.credential]);s.classList.toggle('wdc-warn',error);}}
-        if (messageArea) { messageArea.textContent = Core.scrub(text, 1000, [config.credential]); messageArea.classList.toggle("sl-error", error); }
+        const safe = Core.scrub(text, 1000, [config.credential]);
+        for (const n of [messageArea,settingsStatus]) if (n) {
+            n.textContent = safe;
+            n.classList.toggle("sl-error", error);
+        }
+        if (wd?.mounted) {
+            const s = document.querySelector("#wdc-host .wdc-status");
+            if (s) {
+                s.textContent = error ? "Check ScriptLink settings" : "ScriptLink";
+                s.classList.toggle("wdc-warn",error);
+            }
+        }
     }
     async function action(fn) {
-        if (busy) return;
+        if (busy || disposed) return;
         let release;
         actionIdle = new Promise(resolve => {release = resolve;});
-        busy = true; setBusy();
-        try { await fn(); } catch (e) { notify(e.message || "Action failed.", true); MyDebug.log({event: "Action failed", message: Core.scrub(e.message, 200, [config.credential])}, "ERROR"); }
-        finally { busy = false; setBusy(); release(); }
+        busy = true;
+        try { setBusy(); await fn(); }
+        catch (e) {
+            notify(e?.message || "Action failed.", true);
+            MyDebug.log({event:"Action failed", operation:fn === sync ? "sync" : "control"}, "ERROR");
+        } finally {
+            busy = false; release(); setBusy();
+            if (pendingReload) queueReload();
+            if (syncDue) { syncDue = false; scheduleSync(); }
+        }
     }
     async function importSelectedFiles(files) {
         // A picker can return after a background sync starts. Retain its File objects
@@ -499,10 +596,17 @@ function wdPrivateStore(){
     function setBusy() {
         if (!panel) return;
         panel.setAttribute("aria-busy", String(busy));
-        panel.querySelectorAll("button,input,select,textarea").forEach(node => { if (!node.classList.contains("sl-close")) node.disabled = busy; });
+        const lock = scope => scope.querySelectorAll("button,input,select,textarea").forEach(node => {
+            if (!node.classList.contains("sl-close") && node.disabled !== busy) node.disabled = busy;
+        });
+        lock(panel);
+        if (settingsArea && settingsArea.parentNode !== settingsHome) lock(settingsArea);
+        if (secretInput) secretInput.disabled = busy;
+        if (settingsArea) settingsArea.setAttribute("aria-busy", String(busy));
     }
     function endpoint(value) {
-        const m = String(value || "").trim().match(/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/);
+        if (typeof value !== "string" || value.length > 512) throw Error("Invalid deployment URL.");
+        const m = value.trim().match(/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/);
         if (!m) throw new Error("Use the deployed Google Apps Script URL ending in /exec, without query parameters.");
         return m[0];
     }
@@ -510,173 +614,389 @@ function wdPrivateStore(){
         if (!globalThis.crypto || !crypto.getRandomValues) throw new Error("This browser needs secure random-number support.");
         const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
     }
-    function request(payload) {
-        const url = endpoint(config.endpoint), body = JSON.stringify({...payload, protocol: 1, credential: config.credential});
-        return new Promise((resolve, reject) => {
-            let done = false, redirects = 0;
-            const finish = (error, response) => { if (done) return; done = true; clearTimeout(timer); if (error) reject(error); else resolve(response); };
-            // A network deadline only. Never used to find elements.
-            const timer = setTimeout(() => finish(new Error("Sync timed out. Your local list is retained; retry to check whether the server saved it.")), 35000);
-            const onload = response => {
+    function request(payload, target = config) {
+        const url = endpoint(target.endpoint);
+        if (!credentialValid(target.credential)) throw Error("Check your device credential.");
+        const body = JSON.stringify({...payload, protocol:1, credential:target.credential});
+        if (body.length > 700000) throw Error("The list exceeds the bridge request limit. Shorten notes and retry.");
+        return new Promise((resolve,reject) => {
+            let done = false, redirects = 0, active;
+            const finish = (error, result) => {
                 if (done) return;
-                if (response && [301, 302, 303].includes(response.status)) {
-                    const match = String(response.responseHeaders || "").match(/^location:\s*(https:\/\/script\.googleusercontent\.com\/macros\/echo\?[^\r\n\s]+)\s*$/im);
-                    if (!match || ++redirects > 2) return finish(new Error("Unexpected sync redirect. Check the deployment is accessible without a Google sign-in."));
-                    // Apps Script's one-time response URL contains no client credential.
-                    // PDA's native POST may return a 302 instead of following it.
-                    // Fetch only the Google response with GET; never resend the POST body.
-                    const redirected = match[1];
-                    if (typeof PDA_httpGet === "function") Promise.resolve(PDA_httpGet(redirected, {})).then(onload, failure);
-                    else {
-                        const gmGet = typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : typeof GM !== "undefined" && typeof GM.xmlHttpRequest === "function" ? GM.xmlHttpRequest.bind(GM) : null;
-                        if (gmGet) {try {const request = gmGet({method: "GET", url: redirected, anonymous: true, timeout: 30000, onload, onerror: failure, ontimeout: failure}); if (request && typeof request.catch === "function") request.catch(failure);} catch (_) {failure();}}
-                        else fetch(redirected, {credentials: "omit"}).then(async r => onload({status: r.status, responseText: await r.text()}), failure).catch(failure);
-                    }
-                    return;
-                }
-                if (!response || response.status < 200 || response.status >= 300) return finish(new Error("Sync HTTP request failed. Check the deployment and network."));
-                try {
-                    if (typeof response.responseText !== "string" || response.responseText.length > 1500000) throw new Error();
-                    const parsed = JSON.parse(response.responseText);
-                    if (!parsed || typeof parsed.ok !== "boolean") throw new Error();
-                    finish(null, parsed);
-                } catch (_) { finish(new Error("Expected ScriptLink JSON. Check deployment access is Anyone and both Google domains are allowed.")); }
+                done = true;
+                clearTimeout(timer);
+                abortRequest = null;
+                if (error) reject(error); else resolve(result);
             };
-            const failure = () => finish(new Error("Cannot reach Sheets. Your local list is retained."));
-            try {
-                if (typeof PDA_httpPost === "function") {
-                    Promise.resolve(PDA_httpPost(url, {"Content-Type": "text/plain;charset=utf-8"}, body)).then(onload, failure);
-                } else {
-                    const gmRequest = typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : typeof GM !== "undefined" && typeof GM.xmlHttpRequest === "function" ? GM.xmlHttpRequest.bind(GM) : null;
-                    if (gmRequest) {
-                        const result = gmRequest({method: "POST", url, headers: {"Content-Type": "text/plain;charset=utf-8"}, data: body, timeout: 30000, anonymous: true, onload, onerror: failure, ontimeout: failure});
-                        if (result && typeof result.catch === "function") result.catch(failure);
-                    } else {
-                        // Standard Web API fallback is attempted only when no manager bridge exists.
-                        fetch(url, {method: "POST", headers: {"Content-Type": "text/plain;charset=utf-8"}, body, credentials: "omit", redirect: "follow"})
-                            .then(async r => onload({status: r.status, responseText: await r.text()}), failure).catch(failure);
-                    }
+            const failure = () => finish(Error("Cannot reach Sheets. Your local list is retained."));
+            const cancel = () => {
+                if (done) return;
+                finish(Error("Sync interrupted. Your local list is retained. Sync again to check the server."));
+                try { active?.abort?.(); } catch (_) {}
+            };
+            // Transport deadline only. Never used for element discovery.
+            const timer = setTimeout(cancel, 35000);
+            abortRequest = cancel;
+            const echo = /^https:\/\/script\.googleusercontent\.com\/macros\/echo\?[^\s#\\]+$/;
+            function onload(response) {
+                if (done) return;
+                const status = Number(response?.status);
+                if ([301,302,303].includes(status)) {
+                    const headers = response.responseHeaders;
+                    const to = typeof headers === "string" ? headers.match(/^location:[ \t]*([^\r\n]+)$/im)?.[1]?.trim() :
+                        headers?.location ?? headers?.Location;
+                    if (!echo.test(to || "") || ++redirects > 2 || to.includes(target.credential))
+                        return finish(Error("Unexpected sync redirect. Check the web app deployment."));
+                    return send("GET",to);
                 }
-            } catch (_) { failure(); }
+                const finalURL = response?.finalUrl || response?.finalURL;
+                if (finalURL && finalURL !== url && !echo.test(finalURL)) return finish(Error("Unexpected sync redirect. Check deployment access."));
+                if (!Number.isInteger(status) || status < 200 || status >= 300) return finish(Error("Sync HTTP request failed. Check the deployment and network."));
+                try {
+                    if (typeof response.responseText !== "string" || response.responseText.length > 2000000) throw Error();
+                    const parsed = JSON.parse(response.responseText);
+                    if (!parsed || typeof parsed.ok !== "boolean") throw Error();
+                    finish(null,parsed);
+                } catch (_) { finish(Error("Expected ScriptLink JSON. Check the deployment and both Google domains.")); }
+            }
+            function send(method,destination) {
+                const post = method === "POST", headers = post ? {"Content-Type":"text/plain;charset=utf-8"} : {};
+                try {
+                    if (post && typeof PDA_httpPost === "function") {
+                        Promise.resolve(PDA_httpPost(destination, headers, body)).then(onload).catch(failure);
+                    } else if (!post && typeof PDA_httpGet === "function") {
+                        Promise.resolve(PDA_httpGet(destination, headers)).then(onload).catch(failure);
+                    } else {
+                        const gm = typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest :
+                            typeof GM !== "undefined" && typeof GM.xmlHttpRequest === "function" ? GM.xmlHttpRequest.bind(GM) : null;
+                        if (gm) {
+                            let delivered = false;
+                            const once = response => {
+                                if (delivered || done) return;
+                                delivered = true; onload(response);
+                            };
+                            const result = gm({method, url:destination, headers, ...(post ? {data:body} : {}),
+                                anonymous:true, timeout:30000, onload:once, onerror:failure, onabort:failure, ontimeout:failure});
+                            if (!delivered) active = result;
+                            // Some managers return a promise and also call onload. Never send the redirect twice.
+                            if (typeof result?.then === "function") result.then(r=>{if (r) once(r);},failure).catch(failure);
+                            else result?.catch?.(failure);
+                        } else {
+                            active = typeof AbortController === "function" ? new AbortController() : null;
+                            fetch(destination,{method,headers,...(post ? {body} : {}),credentials:"omit",referrerPolicy:"no-referrer",
+                                redirect:"follow",signal:active?.signal}).then(async r => onload({status:r.status, finalUrl:r.url,
+                                responseText:await r.text()})).catch(failure);
+                        }
+                    }
+                } catch (_) { failure(); }
+            }
+            send("POST",url);
         });
     }
-    function responseData(remote) {
-        if (remote.protocol !== 1 || !/^\d{1,10}$/.test(remote.memberId || "") || !remote.device || !/^d-[a-f0-9-]{36}$/.test(remote.device.id || "") || !Number.isSafeInteger(remote.revision) || remote.revision < 0) throw new Error("Invalid sync response.");
-        const bound = config.endpoint + "|" + remote.memberId;
-        if (data.bound && data.bound !== bound) throw new Error("This connection belongs to another profile. Export your list, then use Start separate profile in Settings before connecting it.");
+    function responseData(remote, target = config) {
+        if (remote.protocol !== 1 || typeof remote.memberId !== "string" || !/^\d{1,10}$/.test(remote.memberId) ||
+            !remote.device || typeof remote.device.id !== "string" || !/^d-[a-f0-9-]{36}$/.test(remote.device.id) ||
+            !Number.isSafeInteger(remote.revision) || remote.revision < 0) throw Error("Invalid sync response.");
+        const bound = target.endpoint + "|" + remote.memberId;
+        if (data.bound && data.bound !== bound) throw Error("This connection belongs to another profile. Back up your list and use Start separate profile first.");
+        if (data.bound && remote.revision < data.revision) throw Error("Sheets returned an older revision. Your saved list is unchanged. Check the workbook before retrying.");
+        if (!Array.isArray(remote.scripts) || remote.scripts.some(r=>typeof r?.id !== "string" || !/^sl-[a-f0-9]{32}$/.test(r.id)))
+            throw Error("Sheets returned invalid script IDs. Your local list is unchanged.");
         const devices = cleanDevices(remote.devices), current = devices.find(d => d.id === remote.device.id);
-        return {scripts: Core.records(remote.scripts, [config.credential]), states: current ? current.states : [], devices, catalog: cleanCatalog(remote.catalog), bound, revision: remote.revision, deviceId: remote.device.id};
+        const scripts = Core.records(remote.scripts, [target.credential]), states = current ? current.states : [];
+        const ids = new Set(scripts.map(s=>s.id));
+        if (devices.some(d=>d.states.some(state=>!ids.has(state.id)))) throw Error("Sheets returned inconsistent device data.");
+        if (data.bound && remote.revision === data.revision && (!Core.equal(scripts,data.baseScripts) ||
+            (data.deviceId === remote.device.id && !Core.equal(states,data.baseStates))))
+            throw Error("The saved revision has different contents in Sheets. Your local list is unchanged.");
+        if (new Set(devices.map(d => d.id)).size !== devices.length || devices.some(d => !/^d-[a-f0-9-]{36}$/.test(d.id)))
+            throw Error("Unexpected device data from Sheets.");
+        return {scripts,states,devices,catalog:cleanCatalog(remote.catalog),bound,revision:remote.revision,deviceId:remote.device.id};
     }
-    function adopt(remote, mergeLocal) {
-        const r = responseData(remote);
+    function mergedSnapshot(r) {
         const sameDevice = !data.deviceId || data.deviceId === r.deviceId;
-        const sm = mergeLocal ? Core.merge(data.baseScripts, data.scripts, r.scripts) : {merged: r.scripts, conflicts: []};
-        const dm = mergeLocal && sameDevice ? Core.merge(data.baseStates, data.states, r.states) : {merged: r.states, conflicts: []};
-        data = {...data, scripts: sm.merged, states: dm.merged.filter(s => sm.merged.some(r => r.id === s.id)), baseScripts: r.scripts, baseStates: r.states,
-            bound: r.bound, revision: r.revision, devices: r.devices, catalog: r.catalog, deviceId: r.deviceId,
-            conflicts: [...sm.conflicts.map(c => ({...c, kind: "script"})), ...dm.conflicts.map(c => ({...c, kind: "device"}))]};
+        if (!sameDevice && !Core.equal(data.states, data.baseStates)) throw Error("Sync pending device edits with the original credential first.");
+        const empty = data.baseScripts.length && data.scripts.length && !r.scripts.length;
+        const sm = empty ? {merged:data.scripts,conflicts:[]} : Core.merge(data.baseScripts,data.scripts,r.scripts);
+        const dm = empty && sameDevice ? {merged:data.states,conflicts:[]} : sameDevice ?
+            Core.merge(data.baseStates,data.states,r.states) : {merged:r.states,conflicts:[]};
+        if (sm.merged.length > Core.maxScripts) throw Error("The combined list exceeds 300 entries. Back up your local list and reduce it before syncing.");
+        const keys = new Set(sm.merged.map(s => s.id));
+        return {...data,...r, scripts:sm.merged, states:dm.merged.filter(s => keys.has(s.id)), baseScripts:r.scripts, baseStates:r.states,
+            conflicts: empty ? [{id:"empty",kind:"empty"}] : [...sm.conflicts.map(c => ({...c,kind:"script"})),...dm.conflicts.map(c => ({...c,kind:"device"}))]};
     }
-    function dirty() { return !Core.equal(data.scripts, data.baseScripts) || !Core.equal(data.states, data.baseStates); }
-    async function sync() {
-        if (!config.endpoint || !config.credential) { notify("Open Settings to connect this device to Sheets. JSON import and export also work offline."); return; }
-        if (data.conflicts.length) { notify("Resolve the listed conflicts before syncing.", true); return; }
+    function dirty() { return !Core.equal(data.scripts,data.baseScripts) || !Core.equal(data.states,data.baseStates); }
+    function serverError(result) {
+        const hints = {
+            UNAUTHORIZED:"Check the credential for this device. The workbook owner can issue another one.",
+            RATE_LIMIT:"The bridge is busy. Wait a minute before syncing again.",
+            PROFILE_CORRUPT:"Ask the workbook owner to check Profiles and History.",
+            PROFILE_FULL:"Back up the list and shorten long notes or URLs.",
+            DEVICE_LIMIT:"Ask the workbook owner to review old devices.",
+            CATALOG_DUPLICATE:"Ask the owner to check duplicate Catalog rows.",
+            CATALOG_FULL:"Ask the owner to check the Catalog size.",
+            BUSY:"Another update is running. Try again shortly.",
+            SETUP_REQUIRED:"The owner needs to check the workbook setup."
+        };
+        const code = typeof result.code === "string" && Core.own(hints,result.code) ? result.code : "INVALID_RESPONSE";
+        return Error("Sheets " + code + ". " + (hints[code] || "Check the deployment. Your local edits are retained."));
+    }
+    async function commit(next) {
+        await localAdapter.set(CACHE_KEY,next);
+        data = next;
+    }
+    function staleConnection() {
+        clearTimeout(syncTimer); syncDue = false; connectionChanged = true;
+        config = {...config,credential:""};
+        if (secretInput) secretInput.value = "";
+        updateAccess();
+        notify("Connection changed in another tab. Reload before syncing or editing settings.",true);
+    }
+    async function ensureConnection() {
+        if (storageFailure) throw Error("Storage could not be loaded. Check access and reload before syncing.");
+        if (!storageReady) return;
+        const saved = await localAdapter.get(CONFIG_KEY,{});
+        if ((saved.endpoint || "") !== config.endpoint || (saved.auto !== false) !== config.auto ||
+            (privateStore && (saved.credential || "") !== config.credential)) staleConnection();
+        if (connectionChanged) throw Error("Connection changed in another tab. Reload before continuing.");
+    }
+    async function checkSnapshot() {
+        if (disposed || connectionChanged) throw Error("Connection changed. Reload to continue.");
+        // A second tab or webview may lack Web Locks. Never knowingly replace a newer saved edit.
+        // Web Locks are origin-scoped. Userscript-manager storage can span both Torn hosts.
+        const current = normalizeCache(await localAdapter.get(CACHE_KEY,blank()));
+        if (!Core.equal(data,current)) {
+            if (data.bound && data.bound !== current.bound) {staleConnection();throw Error("Another tab changed the profile. Reload to continue.");}
+            data = current;
+            throw Error("Another tab changed the list. Review it and sync again.");
+        }
+    }
+    async function sync(candidate) {
+        clearTimeout(syncTimer); syncDue = false;
+        const target = candidate || config;
+        if (connectionChanged) throw Error("Connection changed in another tab. Reload before syncing.");
+        if (!target.endpoint || !target.credential) { notify("Open Settings to connect this device to Sheets. JSON import and export work offline."); return; }
         await lockLocal(async () => {
+            await ensureConnection();
             await reload();
-            if (data.conflicts.length) throw new Error("Resolve the listed conflicts first.");
-            notify("Syncing with Sheets..."); MyDebug.log({event: "Sync started", scripts: data.scripts.length});
+            if (data.conflicts.length) {renderList();throw Error("Resolve the conflicts in your list before syncing.");}
+            if (data.bound && !data.bound.startsWith(target.endpoint+"|")) throw Error("This deployment belongs to another profile. Back up your list and use Start separate profile first.");
+            notify("Syncing with Sheets…"); MyDebug.log({event:"Sync started", scripts:data.scripts.length});
             try {
-                const remote = await request({action: "read"});
-                if (!remote.ok) throw new Error("Sheets response: " + Core.scrub(remote.code, 80));
-                adopt(remote, true); await persist();
-                if (data.conflicts.length) { notify("Concurrent edits need your choice. Both versions are retained below.", true); renderList(); return; }
-                let viewWarning = remote.memberViewWarning || "";
-                if (dirty()) {
-                    const result = await request({action: "save", baseRevision: data.revision, requestId: randomId(), scripts: Core.records(data.scripts, [config.credential]), deviceStates: Core.deviceStates(data.states, [config.credential])});
-                    if (result.code === "CONFLICT") { adopt(result, true); await persist(); notify("Another device saved first. Review conflicts, then Sync now again.", true); renderList(); return; }
-                    if (!result.ok) throw new Error("Sheets response: " + Core.scrub(result.code, 80));
-                    adopt(result, false);
-                    viewWarning = result.memberViewWarning || "";
+                const remote = await request({action:"read"}, target);
+                if (!remote.ok) throw serverError(remote);
+                const r = responseData(remote,target);
+                const next = mergedSnapshot(r);
+                await checkSnapshot();
+                await ensureConnection();
+                if (candidate) {
+                    await localAdapter.set(CONFIG_KEY,storedConfig(target));
+                    config = target;
+                    if (secretInput) syncForm(); else updateAccess();
                 }
-                data.lastSync = new Date().toISOString(); await persist(); failures = 0; retryAt = 0;
-                const summary = data.scripts.length ? `Synced ${data.scripts.length} scripts with Sheets (revision ${data.revision}). Device installation status is manually confirmed.` : "Connected to Sheets. Your list is empty. Use Import to review a Tampermonkey JSON backup, TornPDA JSON export or extracted .user.js files, then confirm the import. Installed scripts are not detected automatically.";
-                const warning = viewWarning ? " The member tab was not refreshed. Save a copy of any spreadsheet edits, then use ScriptLink > Open / refresh member tab." : "";
-                notify(summary + warning);
-                MyDebug.log({event: "Sync completed", revision: data.revision, scripts: data.scripts.length});
-            } catch (e) { failures++; retryAt = Date.now() + Math.min(900000, 30000 * 2 ** Math.min(failures, 5)); await persist(); throw e; }
-            finally { renderList(); }
+                if (next.conflicts.length) {
+                    await commit(next);
+                    notify("Open the ScriptLink list to choose which version to keep. No changes were sent.",true);
+                    return;
+                }
+                let warning = remote.memberViewWarning, final = next;
+                if (!Core.equal(next.scripts,r.scripts) || !Core.equal(next.states,r.states)) {
+                    const result = await request({action:"save",baseRevision:r.revision,requestId:randomId(),
+                        scripts:Core.records(next.scripts,[target.credential]),deviceStates:Core.deviceStates(next.states,[target.credential])},target);
+                    await checkSnapshot();
+                    await ensureConnection();
+                    if (!result.ok && result.code === "CONFLICT") {
+                        const newer = responseData(result,target);
+                        if (newer.bound !== r.bound || newer.revision <= r.revision || newer.deviceId !== r.deviceId) throw Error("Unexpected conflict response. Local data retained.");
+                        await commit(mergedSnapshot(newer));
+                        notify("Another device saved first. Review your list and sync again.",true);
+                        return;
+                    }
+                    if (!result.ok) throw serverError(result);
+                    const saved = responseData(result,target);
+                    if (saved.bound !== r.bound || saved.deviceId !== r.deviceId || saved.revision !== r.revision+1 ||
+                        !Core.equal(saved.scripts,next.scripts) || !Core.equal(saved.states,next.states))
+                        throw Error("Sheets did not confirm the expected list. Local edits retained. Sync again to check.");
+                    final = {...next,...saved,baseScripts:saved.scripts,baseStates:saved.states};
+                    warning = result.memberViewWarning;
+                }
+                await commit({...final,lastSync:new Date().toISOString()});
+                failures = 0; retryAt = 0;
+                const summary = data.scripts.length ? `Synced ${data.scripts.length} ${data.scripts.length === 1 ? "script" : "scripts"} with Sheets (revision ${data.revision}).` :
+                    "Connected to Sheets. Your list is empty. Use Import or Add script. Installed scripts are not detected automatically.";
+                notify(summary + (warning ? " Save any spreadsheet edits before refreshing the member tab." : ""), !!warning);
+                MyDebug.log({event:"Sync completed",revision:data.revision,scripts:data.scripts.length});
+            } catch (error) {
+                failures++; retryAt = Date.now()+Math.min(900000,30000*2**Math.min(failures,5));
+                throw error;
+            } finally { renderList(); }
         });
     }
     function scheduleSync() {
         clearTimeout(syncTimer);
-        if (!config.auto || !config.endpoint || !config.credential || data.conflicts.length || document.hidden) return;
-        // Coalesce network writes; this timer does not observe or wait for DOM elements.
-        syncTimer = setTimeout(() => { if (!busy) void action(sync); }, Math.max(3000, retryAt - Date.now()));
+        if (disposed || connectionChanged || !storageReady || !config.auto || !config.endpoint || !config.credential || data.conflicts.length || document.hidden) return;
+        // Coalesce network writes, never poll for DOM elements.
+        syncTimer = setTimeout(() => {
+            if (document.hidden || connectionChanged || disposed) return;
+            if (busy) syncDue = true;
+            else void action(sync);
+        }, Math.max(3000,retryAt-Date.now()));
     }
     function el(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; }
     function button(text, fn, title) { const node = el("button", text); node.type = "button"; if (title) {node.title = title; node.setAttribute("aria-label", title);} node.addEventListener("click", event => event.isTrusted && void action(fn)); return node; }
     function select(options, value, handler) {
         const node = el("select"); for (const option of options) { const item = el("option", option); item.value = option; node.append(item); } node.value = value;
-        if (handler) node.addEventListener("change", () => void action(() => handler(node.value))); return node;
+        if (handler) node.addEventListener("change", event => event.isTrusted && void action(() => handler(node.value))); return node;
     }
     function link(url, text, title) { const a = el("a", text); a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer"; a.title = title || text; a.setAttribute("aria-label", title || text); return a; }
     function field(label, input) { const box = el("label", undefined, "sl-field"); box.append(el("span", label), input); return box; }
     function textInput(value = "", placeholder = "") { const input = el("input"); input.value = value; input.placeholder = placeholder; return input; }
-    function allRecords() {
-        const result = data.scripts.map(r => ({...r, mine: true, faction: data.catalog.find(c => Core.identityEqual(r, c)) || null}));
-        for (const c of data.catalog) if (!result.some(r => Core.identityEqual(r, c))) result.push({...Core.record(c), mine: false, faction: c});
-        return result.sort((a, b) => a.name.localeCompare(b.name));
+    let listIndex;
+    function indexRecords() {
+        // Filters reuse the same index until the immutable snapshot changes.
+        if (listIndex?.snapshot === data) return listIndex;
+        const byId = new Map(), byName = new Map(), byURL = new Map();
+        const k = (a,b) => JSON.stringify([a,b]);
+        function add(r) {
+            byId.set(r.id,r);
+            if (r.namespace) byName.set(k(r.namespace,r.name),r);
+            if (r.sourceUrl) byURL.set(k(r.sourceUrl,r.name),r);
+        }
+        const rows = data.scripts.map(r => ({...r,mine:true,faction:null}));
+        rows.forEach(add);
+        for (const c of data.catalog) {
+            const entry = byId.get(c.id) || (c.namespace && byName.get(k(c.namespace,c.name))) ||
+                (c.sourceUrl && byURL.get(k(c.sourceUrl,c.name)));
+            if (entry) entry.faction ||= c;
+            else {
+                const row = {...Core.record(c),mine:false,faction:c};
+                add(row); rows.push(row);
+            }
+        }
+        rows.sort((a,b) => a.name.localeCompare(b.name));
+        const stateMap = states => new Map(states.map(s => [s.id,s]));
+        const states = stateMap(data.states);
+        const other = data.devices.filter(d => d.id !== data.deviceId).map(d => ({label:d.label,states:stateMap(d.states)}));
+        const packages = new Set();
+        for (const row of rows) {
+            row.terms = [row.name,row.tags,row.notes,row.category].join(" ").toLowerCase();
+            row.status = states.get(row.id)?.status || "Unknown";
+            row.groups = (row.faction?.packages || "").split(",").map(x => x.trim()).filter(Boolean);
+            row.groups.forEach(x => packages.add(x));
+        }
+        return listIndex = {snapshot:data, rows, states, other, packages:[...packages].sort(), changed:dirty()};
     }
     function filtered() {
-        return allRecords().filter(r => {
+        return indexRecords().rows.filter(r => {
             if (view === "My scripts" && !r.mine) return false;
             if (view === "Faction supported" && !r.faction?.supported) return false;
-            if (view === "Packages" && (!packageFilter || !(r.faction?.packages || "").split(",").map(x => x.trim()).includes(packageFilter))) return false;
+            if (view === "Packages" && !r.groups.includes(packageFilter)) return false;
             if (Core.categories.includes(view) && r.category !== view) return false;
-            const status = data.states.find(s => s.id === r.id)?.status || "Unknown";
-            if (statusFilter !== "All statuses" && status !== statusFilter) return false;
-            return !search || [r.name, r.tags, r.notes, r.category].join(" ").toLowerCase().includes(search);
+            return (statusFilter === "All statuses" || r.status === statusFilter) && (!search || r.terms.includes(search));
         });
     }
+    function resetFilters(next = "All") {
+        view = next; search = ""; packageFilter = ""; statusFilter = "All statuses"; visibleLimit = 24;
+        searchInput.value = ""; statusSelect.value = statusFilter;
+        renderList();
+        if (nav?.scrollTo) nav.scrollTo(0,0);
+        if (settingsHome) settingsHome.scrollTop = 0;
+    }
     function renderList() {
-        if (!listArea) return;
-        nav.querySelectorAll("button").forEach(b => {const active = b.textContent === view; b.classList.toggle("sl-active", active); b.setAttribute("aria-pressed", String(active));});
+        if (frame) {cancelAnimationFrame(frame);frame = 0;}
+        if (!listArea || disposed) return;
+        if (panel.hidden) {listArea.replaceChildren();listIndex = null;return;}
+        const index = indexRecords();
+        nav.querySelectorAll("button").forEach(b => {
+            const active = b.textContent === view;
+            b.classList.toggle("sl-active",active); b.setAttribute("aria-pressed",String(active));
+        });
         listArea.replaceChildren();
-        stats.textContent = `${data.scripts.length} in your list · ${data.catalog.filter(c => c.supported).length} faction supported · ${dirty() ? "Changes pending" : "No pending changes"}${data.lastSync ? " · Last sync " + new Date(data.lastSync).toLocaleString() : ""}`;
+        stats.replaceChildren();
+        const pending = data.conflicts.length ? "Review needed" : index.changed ? "Changes pending" : data.lastSync ? "No pending changes" : "Local list";
+        const last = data.lastSync && Number.isFinite(Date.parse(data.lastSync)) ?
+            "Last sync " + new Date(data.lastSync).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}) : "";
+        stats.append(el("span",data.scripts.length+" in your list"),el("span",data.catalog.filter(c=>c.supported).length+" faction supported"),
+            el("span",pending,index.changed || data.conflicts.length ? "sl-warning" : ""));
+        if (last) stats.append(el("span",last));
         if (data.conflicts.length) renderConflicts();
         if (view === "Packages") {
-            const names = [...new Set(data.catalog.flatMap(c => (c.packages || "").split(",").map(x => x.trim()).filter(Boolean)))].sort();
+            const names = index.packages;
             if (!names.includes(packageFilter)) packageFilter = names[0] || "";
-            if (names.length) listArea.append(field("Faction package", select(names, packageFilter, v => {packageFilter = v; renderList();})), button("Add package to my list", () => addMany(filtered())));
-            else listArea.append(el("p", "No packages yet. The owner can enter comma-separated package names in Catalog column K."));
+            const tools = el("div",undefined,"sl-row sl-package");
+            if (names.length) {
+                tools.append(field("Faction package",select(names,packageFilter,v=>{packageFilter=v;visibleLimit=24;renderList();})),
+                    button("Add package to my list",()=>addMany(filtered())));
+            } else tools.append(el("p","No packages yet. The owner can add package names in Catalog column K."));
+            listArea.append(tools);
         }
         const rows = filtered();
-        if (!rows.length) listArea.append(el("p", data.scripts.length || data.catalog.length ? "No scripts match this view. Try All, clear the search, or select All statuses." : "Your script list is empty. Click Import, select a Tampermonkey JSON backup, TornPDA JSON export or extracted .user.js files, review the preview, then click Import these entries. ScriptLink cannot automatically read another script manager's inventory."));
-        for (const r of rows) {
-            const card = el("article", undefined, "sl-card");
-            const head = el("div", undefined, "sl-row"), title = el("strong", r.name);
-            head.append(title, el("span", r.category, "sl-chip"));
-            if (r.faction?.supported) head.append(el("span", "Faction supported", "sl-chip sl-supported"));
-            if (r.sourceUrl) head.append(link(r.sourceUrl, "🔗", "Source page for " + r.name));
-            if (r.downloadUrl) head.append(link(r.downloadUrl, "Install", "Open installer for " + r.name));
-            card.append(head, el("p", `${r.mine ? "In your list" : "Catalog only"} · Compatibility: ${r.compatibility} · Reference version: ${r.version || "unknown"}`, "sl-muted"));
-            if (r.tags) card.append(el("p", "Tags: " + r.tags));
-            if (r.notes) card.append(el("p", r.notes));
-            if (r.faction?.version) card.append(el("p", "Faction reference version: " + r.faction.version + (r.faction.reviewedAt ? " · Reviewed " + r.faction.reviewedAt : ""), "sl-muted"));
-            if (!r.sourceUrl && !r.downloadUrl) card.append(el("p", "Source link missing or blocked by sanitization. Edit to add a public source.", "sl-warning"));
-            const controls = el("div", undefined, "sl-row");
-            if (r.mine) {
-                const status = data.states.find(s => s.id === r.id)?.status || "Unknown";
-                controls.append(field("This device (manual)", select(Core.statuses, status, value => change(() => {
-                    data.states = data.states.filter(s => s.id !== r.id); data.states.push({id: r.id, status: value, version: "", checkedAt: new Date().toISOString()});
-                }))), button("Edit", () => showEditor(r)), button("Remove from list", async () => {
-                    if (!confirm("Remove " + r.name + " from your shared list? This does not uninstall it. Its device status entries will also be removed.")) return;
-                    await change(() => {data.scripts = data.scripts.filter(s => s.id !== r.id); data.states = data.states.filter(s => s.id !== r.id);});
-                }));
-                for (const d of data.devices.filter(d => d.id !== data.deviceId)) {const state = d.states.find(s => s.id === r.id); if (state) card.append(el("p", `${d.label}: ${state.status}${state.version ? " v" + state.version : ""}${state.checkedAt ? " · " + new Date(state.checkedAt).toLocaleDateString() : ""}`, "sl-muted"));}
-            } else controls.append(button("Add to my list", () => addMany([r])));
-            card.append(controls); listArea.append(card);
+        listCount.textContent = rows.length + (rows.length === 1 ? " script" : " scripts");
+        clearFilters.hidden = !(searchInput.value || view !== "All" || statusFilter !== "All statuses");
+        if (!rows.length && !(view === "Packages" && !index.packages.length)) {
+            const empty = el("div",undefined,"sl-empty");
+            const any = data.scripts.length || data.catalog.length;
+            empty.append(el("strong",any ? "No matching scripts" : "Your script list is empty"),
+                el("p",any ? "Clear the filters to see all available scripts." :
+                "Sync a saved list or import a Tampermonkey or TornPDA export. You can also add scripts one at a time. Installation status is set manually."));
+            if (any) empty.append(button("Show all scripts",()=>resetFilters()));
+            listArea.append(empty);
         }
-        setBusy();
+        const frag = document.createDocumentFragment();
+        for (const r of rows.slice(0,visibleLimit)) frag.append(scriptCard(r,index));
+        listArea.append(frag);
+        if (rows.length>visibleLimit) {
+            const more = button("Show "+Math.min(24,rows.length-visibleLimit)+" more ("+visibleLimit+" of "+rows.length+")",()=>{
+                const start = visibleLimit, batch = document.createDocumentFragment();
+                visibleLimit += 24;
+                for (const r of rows.slice(start,visibleLimit)) batch.append(scriptCard(r,index));
+                more.before(batch);
+                if (visibleLimit>=rows.length) more.remove();
+                else more.textContent = "Show "+Math.min(24,rows.length-visibleLimit)+" more ("+visibleLimit+" of "+rows.length+")";
+                listArea.querySelectorAll("article")[start]?.focus({preventScroll:true});
+            });
+            more.className = "sl-more"; listArea.append(more);
+        }
+        if (busy) setBusy();
+    }
+    function scriptCard(r,index) {
+        const card = el("article",undefined,"sl-card");
+        card.tabIndex = -1;
+        const head = el("div",undefined,"sl-row sl-cardhead");
+        head.append(el("strong",r.name), el("span",r.category,"sl-chip"));
+        if (r.faction?.supported) head.append(el("span","Faction supported","sl-chip sl-supported"));
+        if (r.sourceUrl) head.append(link(r.sourceUrl,"Source ↗","Source page for "+r.name));
+        if (r.downloadUrl) head.append(link(r.downloadUrl,"Install ↗","Open installer for "+r.name));
+        const meta = [r.mine ? "In your list" : "Catalog only", r.compatibility === "Unknown" ? "Compatibility unknown" : r.compatibility === "Both" ? "Desktop and TornPDA" : r.compatibility];
+        if (r.version) meta.push("Reference v"+r.version);
+        card.append(head,el("p",meta.join(" · "),"sl-muted"));
+        if (r.tags) card.append(el("p", "Tags · " + r.tags));
+        if (r.notes) card.append(el("p", r.notes));
+        if (r.faction?.version) card.append(el("p", "Faction reference v"+r.faction.version+(r.faction.reviewedAt ? " · Reviewed "+r.faction.reviewedAt : ""), "sl-muted"));
+        if (!r.sourceUrl && !r.downloadUrl) card.append(el("p", "No public source link. "+(r.mine ? "Use Edit to add one." : "Ask the catalog owner for a link."), "sl-warning"));
+        const controls = el("div",undefined,"sl-row sl-actions");
+        if (r.mine) {
+            const state = index.states.get(r.id);
+            controls.append(field("This device (manual)",select(Core.statuses,r.status,value=>change(()=>{
+                if (!data.scripts.some(s => s.id === r.id) || !Core.equal(state,data.states.find(s=>s.id===r.id))) throw Error("Device status changed. Review the list again.");
+                data.states = data.states.filter(s => s.id !== r.id);
+                data.states.push({id:r.id,status:value,version:state?.version || "",checkedAt:new Date().toISOString()});
+            }))),button("Edit",()=>showEditor(r)),button("Remove from list",async()=>{
+                if (!confirm("Remove "+r.name+" from your shared list and clear its device status entries? The installed script will stay on the device.")) return;
+                await change(()=>{
+                    if (!Core.equal(data.scripts.find(s=>s.id===r.id),Core.record(r))) throw Error("This script changed. Review it again.");
+                    data.scripts = data.scripts.filter(s => s.id !== r.id); data.states = data.states.filter(s => s.id !== r.id);
+                });
+            }));
+            if (state?.version) card.append(el("p","This device · v"+state.version,"sl-muted"));
+            for (const d of index.other) {
+                const other = d.states.get(r.id);
+                if (other) card.append(el("p",d.label+" · "+other.status+(other.version?" v"+other.version:"")+
+                    (other.checkedAt ? " · "+new Date(other.checkedAt).toLocaleDateString() : ""),"sl-muted"));
+            }
+        } else controls.append(button("Add to my list",()=>addMany([r])));
+        card.append(controls);
+        return card;
     }
     async function addMany(rows, overwrite = false) {
         if (!rows.length) throw new Error("No scripts to add. Import a supported Torn script export or use Add script.");
@@ -691,27 +1011,49 @@ function wdPrivateStore(){
         });
         notify(`${added} added; ${updated} updated; ${kept} already in your list. New entries start with unknown installation status on this device.${config.endpoint && config.credential ? " Use Sync now to send changes to Sheets." : " Connect in Settings to sync with Sheets."}`);
     }
+    function sameConflict(current, shown) {
+        return !!current && current.id === shown.id && current.kind === shown.kind &&
+            ["base","local","remote"].every(key => Core.equal(current[key] ?? null, shown[key] ?? null));
+    }
     function renderConflicts() {
         const box = el("section", undefined, "sl-conflicts"); box.append(el("h3", "Choose which version to keep"));
         data.conflicts.forEach((conflict, index) => {
             const item = el("div", undefined, "sl-card");
+            if (conflict.kind === "empty") {
+                item.append(el("strong","Sheets returned an empty list"),
+                    el("p", "Your " + data.scripts.length + " saved entries are still on this device. Back them up before deciding."),
+                    button("Keep this device’s list", () => change(() => {
+                        if (!sameConflict(data.conflicts[index],conflict)) throw Error("The conflict changed. Review it again.");
+                        data.conflicts.splice(index,1);
+                    },true)),
+                    button("Accept empty list", async () => {
+                        if (!confirm("Clear the local list to match Sheets? Back up your list first.")) return;
+                        await change(() => {
+                            if (!sameConflict(data.conflicts[index],conflict)) throw Error("The conflict changed. Review it again.");
+                            data.scripts = []; data.states = []; data.conflicts.splice(index,1);
+                        },true);
+                    }));
+                box.append(item); return;
+            }
             item.append(el("strong", conflict.kind === "device" ? "Device status conflict" : (conflict.local?.name || conflict.remote?.name || "Removed script")));
             for (const side of ["local", "remote"]) {
                 const value = conflict[side];
                 item.append(el("pre", side + ": " + (value ? JSON.stringify(value, null, 2) : "Removed")), button("Keep " + side, () => change(() => {
-                    const current = data.conflicts[index]; if (!current || current.id !== conflict.id || current.kind !== conflict.kind) throw new Error("Conflict list changed; review again.");
+                    const current = data.conflicts[index]; if (!sameConflict(current,conflict)) throw new Error("Conflict list changed; review again.");
                     const key = conflict.kind === "device" ? "states" : "scripts";
                     data[key] = data[key].filter(r => r.id !== conflict.id);
                     if (value) data[key].push(conflict.kind === "device" ? Core.deviceStates([value])[0] : Core.record(value));
                     data.conflicts.splice(index, 1);
-                })));
+                }, true)));
             }
             box.append(item);
         }); listArea.append(box);
     }
     function showEditor(raw = null) {
         const old = panel.querySelector(".sl-editor"); if (old) old.remove();
-        editOriginal = raw ? Core.record(raw) : null;
+        const editOriginal = raw ? Core.record(raw) : null;
+        const editEpoch = profileEpoch;
+        const originalState = raw ? data.states.find(s => s.id === raw.id) : null;
         const box = el("section", undefined, "sl-editor sl-card"), form = el("form");
         box.append(el("h3", raw ? "Edit script" : "Add a Torn script"));
         const controls = {
@@ -734,20 +1076,38 @@ function wdPrivateStore(){
             const r = Core.record({...value, ...(raw ? {id: raw.id} : {})}, [config.credential]);
             await change(() => {
                 const current = data.scripts.find(s => s.id === r.id);
+                if (editEpoch !== profileEpoch) throw Error("The profile changed. Reopen the editor.");
                 if (editOriginal && !Core.equal(current, editOriginal)) throw new Error("This script changed in another tab. Reopen Edit to avoid overwriting it.");
-                if (!raw && data.scripts.some(s => Core.identityEqual(s, r))) throw new Error("This script is already in your list.");
+                if (data.scripts.some(s => (!raw || s.id !== r.id) && Core.identityEqual(s, r))) throw new Error("This script is already in your list.");
                 data.scripts = data.scripts.filter(s => s.id !== r.id); data.scripts.push(r);
-                if (raw && installedVersion.value.trim()) {const prior = data.states.find(s => s.id === r.id); data.states = data.states.filter(s => s.id !== r.id); data.states.push({id: r.id, status: prior?.status || "Unknown", version: Core.scrub(installedVersion.value, 40), checkedAt: new Date().toISOString()});}
-            }); box.remove(); notify("Saved. Public URLs have tracking/query parameters removed; possible credentials are redacted.");
+                if (raw && installedVersion.value.trim() !== (originalState?.version || "")) {
+                    const prior = data.states.find(s => s.id === r.id);
+                    if (!Core.equal(prior,originalState)) throw Error("Device status changed. Reopen Edit.");
+                    data.states = data.states.filter(s => s.id !== r.id);
+                    data.states.push({id:r.id,status:prior?.status || "Unknown",version:Core.scrub(installedVersion.value,40),checkedAt:new Date().toISOString()});
+                }
+            }); box.remove();
+            if (!raw) resetFilters("My scripts");
+            notify("Script saved. Review your list before sharing it.");
         }), button("Cancel", () => box.remove()));
         form.addEventListener("submit", event => event.preventDefault()); box.append(form); revealSection(box); controls.name.focus();
     }
     function revealSection(box) {
-        showSettings = false; settingsArea.hidden = true;
+        if (!wd?.mounted) {showSettings = false; settingsArea.hidden = true;}
+        settingsButton?.setAttribute("aria-expanded","false");
         listArea.before(box);
         const heading = box.querySelector("h3");
         if (heading) {heading.tabIndex = -1; heading.focus();}
         if (typeof box.scrollIntoView === "function") box.scrollIntoView({block: "start"});
+    }
+    function decodeHeader(encoded) {
+        const max = 540000;
+        let base64 = encoded.slice(0,max).replace(/\s/g,"");
+        const partial = encoded.length>max;
+        if (partial) base64 = base64.slice(0,base64.length - base64.length%4);
+        const binary = atob(base64), bytes = new Uint8Array(binary.length);
+        for (let i=0;i<bytes.length;i++) bytes[i] = binary.charCodeAt(i);
+        return new TextDecoder("utf-8",{fatal:true}).decode(bytes,{stream:partial});
     }
     function importFileText(text, filename) {
         if (typeof text !== "string" || text.length > 20 * 1024 * 1024) throw new Error("File is too large (20 MB maximum).");
@@ -762,7 +1122,8 @@ function wdPrivateStore(){
                 for (const item of backup.scripts) {
                     try {
                         if (!item || typeof item.source !== "string") {skipped++; continue;}
-                        const source = Core.meta(item.source) ? item.source : new TextDecoder("utf-8", {fatal: true}).decode(Uint8Array.from(atob(item.source), character => character.charCodeAt(0)));
+                        // Limit base64 decoding to the header window, not the entire script body.
+                        const source = Core.meta(item.source) ? item.source : decodeHeader(item.source);
                         const record = Core.fromSource(source, {name: item.name, url: item.file_url});
                         if (record) records.push(record); else skipped++;
                     } catch (_) {skipped++;}
@@ -790,6 +1151,7 @@ function wdPrivateStore(){
         }
         pendingImport = Core.dedupe(rows);
         const old = panel.querySelector(".sl-import-preview"); if (old) old.remove();
+        const importEpoch = profileEpoch;
         const box = el("section", undefined, "sl-import-preview sl-card");
         const overwrite = el("input"); overwrite.type = "checkbox";
         box.append(el("h3", "Review sanitized import"), el("p", `${pendingImport.length} Torn scripts found; ${skipped} unrecognized or non-Torn entries skipped. ${issues.length} files could not be imported. Source code, API keys and manager settings are excluded.`));
@@ -797,10 +1159,10 @@ function wdPrivateStore(){
         if (pendingImport.length) {
             const preview = el("textarea"); preview.readOnly = true; preview.setAttribute("aria-label", "Sanitized import preview"); preview.value = JSON.stringify(Core.manifest(pendingImport, [config.credential]), null, 2); preview.style.height = "180px";
             box.append(field("Replace metadata for matching entries (default keeps existing entries)", overwrite), preview, button("Import these entries", async () => {
+                if (profileEpoch !== importEpoch) throw Error("The profile changed. Select your files again.");
                 await addMany(pendingImport, overwrite.checked);
                 pendingImport = []; box.remove();
-                view = "My scripts"; search = ""; packageFilter = ""; statusFilter = "All statuses";
-                searchInput.value = ""; statusSelect.value = statusFilter; renderList();
+                resetFilters("My scripts");
             }));
         } else box.append(el("p", "Nothing to import. Choose a Tampermonkey JSON backup, TornPDA script export, ScriptLink manifest, or userscripts with an explicit torn.com match. You can also use Add script."));
         box.append(button("Cancel", () => {pendingImport = []; box.remove();}));
@@ -809,6 +1171,7 @@ function wdPrivateStore(){
         MyDebug.log({event: "Import preview ready", accepted: pendingImport.length, skipped, failedFiles: issues.length});
     }
     function exportList(rows, label) {
+        if (rows.length > Core.maxScripts) throw Error("This view has more than 300 scripts. Filter by category or use Backup my list.");
         const payload = JSON.stringify(Core.manifest(rows, [config.credential], label), null, 2);
         const box = el("section", undefined, "sl-export sl-card"), text = el("textarea"); text.readOnly = true; text.value = payload; text.style.height = "200px";
         const url = URL.createObjectURL(new Blob([payload], {type: "application/json"}));
@@ -821,104 +1184,429 @@ function wdPrivateStore(){
             if (!result || result.status !== "success") throw new Error("Native file sharing is unavailable. Use Download or Copy JSON.");
         }));
         box.append(text,
-            button("Copy JSON", async () => {text.select(); if (typeof GM_setClipboard === "function") await Promise.resolve(GM_setClipboard(payload, "text")); else if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(payload); else if (!document.execCommand("copy")) throw new Error("Select the JSON and copy it manually."); notify("Sanitized manifest copied.");}),
+            button("Copy JSON", async () => {
+                const methods = [];
+                if (typeof GM_setClipboard === "function") methods.push(()=>GM_setClipboard(payload,"text"));
+                if (typeof GM !== "undefined" && typeof GM.setClipboard === "function") methods.push(()=>GM.setClipboard(payload,"text"));
+                if (navigator.clipboard?.writeText) methods.push(()=>navigator.clipboard.writeText(payload));
+                methods.push(()=>{text.disabled=false;text.select();return document.execCommand("copy");});
+                for (const copy of methods) {
+                    try {if (await copy() !== false) {notify("Sanitized manifest copied.");return;}} catch (_) {}
+                }
+                throw Error("Clipboard unavailable. Select the JSON and copy it manually.");
+            }),
             button("Close preview", () => {URL.revokeObjectURL(url); box.remove();}));
         const old = panel.querySelector(".sl-export"); if (old) {const a = old.querySelector("a"); if (a) URL.revokeObjectURL(a.href); old.remove();}
         revealSection(box);
     }
+    function protectedField() {
+        const shell = el("span",undefined,"sl-secret");
+        const shadow = shell.attachShadow({mode:"closed"});
+        const input = textInput("", "Paste your device credential");
+        input.type = "password"; input.autocomplete = "off"; input.spellcheck = false;
+        input.setAttribute("aria-label","ScriptLink device credential");
+        input.style.cssText = "box-sizing:border-box;display:block;width:100%;min-height:44px;padding:9px 11px;background:#08141e;border:1px solid #436477;border-radius:7px;color:#ecf7ff;font:16px system-ui;outline-color:#ffce80";
+        for (const type of ["input","beforeinput","change","keydown","keyup","keypress","paste","copy","cut","compositionupdate","drop"])
+            input.addEventListener(type,event => {if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation();});
+        shadow.append(input); secretInput = input;
+        return shell;
+    }
+    function syncForm() {
+        urlInput.value = config.endpoint;
+        autoInput.checked = config.auto;
+        secretInput.value = "";
+        secretInput.placeholder = config.credential ? "Leave blank to keep this device credential" : "Paste your device credential";
+        updateAccess();
+    }
+    function clearViews() {
+        for (const node of panel.querySelectorAll(".sl-editor,.sl-import-preview,.sl-export")) {
+            if (node.classList.contains("sl-export")) URL.revokeObjectURL(node.querySelector("a").href);
+            node.remove();
+        }
+        pendingImport = []; resetFilters();
+    }
+    async function disconnect(reset) {
+        if (reset && !confirm("Have you backed up unsynced changes? This clears the local list and connection on this device. Sheets will keep its copy.")) return;
+        clearTimeout(syncTimer); syncDue = false;
+        await lockLocal(async () => {
+            await ensureConnection();
+            const next = reset ? emptyConfig() : {...config,credential:""};
+            if (reset) await reload();
+            if (reset && typeof nativeStorage?.setMany === "function") {
+                const fresh = blank();
+                let ok;
+                try {ok = (await nativeStorage.setMany({[CONFIG_KEY]:next,[CACHE_KEY]:fresh})) !== false;} catch (_) {}
+                if (!ok) throw Error("Native storage could not reset this profile. Check storage and try again.");
+                data = fresh;
+            } else {
+                // Disconnect first. A failed second write must leave the list recoverable.
+                await localAdapter.set(CONFIG_KEY,next);
+                config = next; syncForm();
+                if (reset) await commit(blank());
+            }
+            config = next; syncForm(); retryAt = 0; failures = 0;
+            if (reset) {profileEpoch++;clearViews();}
+        });
+        notify(reset ? "Local profile cleared. Connect another profile or import a backup." :
+            "Disconnected. Your cached list is still available.");
+    }
     function renderSettings() {
         if (settingsArea.childElementCount) return;
-        settingsArea.append(el("h3", "Sheets connection"), el("p", "One private workbook, one credential per device. Use the same member ID for your phone and PC. No Torn API key is needed."));
-        const url = textInput(config.endpoint, "https://script.google.com/macros/s/.../exec"), token = textInput("", "Paste your device credential; leave blank to keep it"); token.type = "password"; token.autocomplete = "off";
-        const auto = el("input"); auto.type = "checkbox"; auto.checked = config.auto;
-        settingsArea.append(field("Apps Script deployment URL", url), field("Device credential", token), field("Sync after edits and when returning to Torn", auto),
-            button("Save connection and sync", async () => {
-                const newEndpoint = endpoint(url.value), credential = wdField(token).value.trim() || config.credential;
-                if(newEndpoint!==config.endpoint&&!wdField(token).value.trim())throw Error('Reenter the device credential for the new destination.');
-                if (!/^slk_[a-f0-9]{64}$/.test(credential)) throw new Error("Paste the credential issued by the workbook owner. This is not a Torn API key.");
-                const next = {endpoint:newEndpoint,credential,auto:auto.checked};
-                if(await localAdapter.set(CONFIG_KEY,privateStore?next:{...next,credential:""})===false)throw Error('Storage denied');
-                config=next;wdField(token).value='';wd?.refresh();await sync();
-            }), button("Disconnect", async () => {clearTimeout(syncTimer); config = {...config, credential: ""}; wdField(token).value = ""; await localAdapter.set(CONFIG_KEY, config); notify("Credential removed from this device. Your cached list remains available.");}),
-            button("Start separate profile", async () => {
-                if (!confirm("Have you exported any unsynced changes? This clears this device's local list and connection. It does not delete anything from Sheets.")) return;
-                clearTimeout(syncTimer); await lockLocal(async () => {data = blank(); await persist();}); config = {endpoint: "", credential: "", auto: true}; await localAdapter.set(CONFIG_KEY, config); url.value = ""; wdField(token).value = ""; renderList(); notify("Local profile cleared. You can connect another profile or import a backup.");
-            }));
-        settingsArea.append(el("p", privateStore ? "Device credentials are stored in private manager storage, excluded from every ScriptLink export." : "This environment has no recognized private storage. The credential stays in memory and must be re-entered after a reload. Lists can still be cached.", "sl-muted"));
-        settingsArea.append(el("p", "Imported broad-match scripts without an explicit torn.com target are skipped. You may add them manually after confirming they are for Torn. A source link or an imported manifest is not a security review."));
-        const debug = el("div", undefined, "sl-row");
-        debug.append(button("🪲", () => MyDebug.toggleView(), "Open debugger"));
-        const copy = el("button", "📋 Copy Logs to Clipboard"); copy.type = "button"; copy.addEventListener("click", function () { void MyDebug.copy(this); }); debug.append(copy);
-        settingsArea.append(el("h3", "Diagnostics & support"), debug);
-        const slot = el("div"); slot.id = "torn-scriptlink-support-slot"; settingsArea.append(slot);
-        wdProtect(token,'ScriptLink device credential');
-        settingsArea.append(Object.assign(el('a','Google terms'),{href:'https://policies.google.com/terms',target:'_blank',rel:'noopener noreferrer'}));
-        wdLocal(slot);debug.dataset.wdDiagnostics='';
+        const top = el("div",undefined,"sl-row sl-setting-title");
+        accessBadge = el("span","","sl-chip");
+        const openList = button("Open script list",async()=>{
+            wd?.close(); await openPanel(true);
+        });
+        openList.className = "sl-open-list";
+        top.append(el("h3","Sheets connection"),accessBadge,openList);
+        settingsStatus = el("p","","sl-settings-status"); settingsStatus.setAttribute("aria-live","polite");
+        settingsArea.append(top,el("p","Use the same member ID on both devices and a separate credential for each. No Torn API key is needed."),settingsStatus);
+        urlInput = textInput(config.endpoint,"https://script.google.com/macros/s/.../exec");
+        urlInput.autocomplete = "off"; urlInput.spellcheck = false;
+        autoInput = el("input"); autoInput.type = "checkbox";
+        const form = el("div",undefined,"sl-form");
+        form.append(field("Apps Script deployment URL",urlInput),field("Device credential",protectedField()),
+            field("Sync after edits and when returning to Torn",autoInput));
+        const actions = el("div",undefined,"sl-row sl-connection-actions");
+        const save = button("Save connection and sync",async()=>{
+            const newEndpoint = endpoint(urlInput.value);
+            const entered = secretInput.value.trim();
+            if (newEndpoint !== config.endpoint && !entered) throw Error("Enter a credential for this deployment.");
+            const credential = entered || config.credential;
+            if (!credentialValid(credential)) throw Error("Paste the device credential issued by the workbook owner.");
+            await sync({endpoint:newEndpoint,credential,auto:autoInput.checked});
+        });
+        save.className = "sl-primary";
+        actions.append(save,button("Disconnect",()=>disconnect(false)),button("Start separate profile",()=>disconnect(true)));
+        const info = el("p", "List storage · "+storageName+". "+(privateStore ? "The script manager stores your credential privately." :
+            "Your credential stays in memory. Enter it again after a reload.")+" Backups exclude credentials. ","sl-muted");
+        info.append(link("https://policies.google.com/terms","Google terms ↗"));
+        settingsArea.append(form,actions,info,el("p","Imports need an explicit Torn match. Check the source before installing a script.","sl-muted"));
+        const debug = el("div",undefined,"sl-row sl-debug");
+        debug.dataset.wdDiagnostics = "";
+        debug.append(button("🪲",()=>MyDebug.toggleView(),"Open debugger"));
+        const copy = el("button","📋 Copy Logs to Clipboard"); copy.type = "button";
+        copy.addEventListener("click",function(event){ if (event.isTrusted) void MyDebug.copy(this); });
+        const slot = el("div"); slot.id = "torn-scriptlink-support-slot";
+        localTip = deckSupport("link");slot.append(localTip);
+        debug.append(copy,slot); settingsArea.append(debug);
+        syncForm();
+    }
+    function joinDeck() {
+        const slot = settingsArea.querySelector("#torn-scriptlink-support-slot");
+        if (!slot) return;
+        wd = createDeckClient("link",MyDebug,()=>deckPanel(settingsArea,shown=>{
+            if (!shown && settingsArea.parentNode !== settingsHome) settingsHome.prepend(settingsArea);
+            settingsButton.setAttribute("aria-expanded",String(shown || showSettings));
+        }),joined=>{
+            if (joined) localTip.remove();
+            else if (localTip.parentNode !== slot) slot.append(localTip);
+        },()=>connectionChanged ? "paused" : config.credential ? (privateStore ? "configured" : "session") : "missing");
+    }
+    function showLocalSettings() {
+        if (wd?.select()) return;
+        showSettings = !showSettings;
+        settingsArea.hidden = !showSettings;
+        settingsButton.setAttribute("aria-expanded",String(showSettings));
+        if (showSettings) {
+            settingsHome.scrollTop = 0;
+            void actionIdle.then(()=>{ if (!settingsArea.hidden && !wd?.mounted) urlInput?.focus({preventScroll:true}); });
+        } else if (secretInput) secretInput.value = "";
+    }
+    function closePanel() {
+        panel.hidden = true; launch.hidden = false;
+        if (secretInput && !wd?.mounted) secretInput.value = "";
+        listArea.replaceChildren(); listIndex = null;
+        launch.setAttribute("aria-expanded","false"); launch.focus({preventScroll:true});
+    }
+    async function openPanel(fromDeck = false) {
+        if (!panel.hidden && !fromDeck) {closePanel();return;}
+        panel.hidden = false; launch.hidden = true;
+        launch.setAttribute("aria-expanded","true");
+        if (fromDeck) {showSettings = false;settingsArea.hidden = true;settingsHome.scrollTop = 0;settingsButton.setAttribute("aria-expanded","false");}
+        try {await reload();} finally {
+            renderList();
+            if (!panel.hidden) panel.querySelector(".sl-close").focus({preventScroll:true});
+        }
+        if (!fromDeck && (!data.lastSync || Date.now()-Date.parse(data.lastSync)>300000)) scheduleSync();
     }
     function mount() {
-        if (!document.body) return;
+        if (!document.body || disposed) return;
         if (root) {if (!root.isConnected) document.body.append(root); return;}
+        if (document.getElementById?.("torn-scriptlink")) {dispose();return;}
         root = el("div"); root.id = "torn-scriptlink";
-        const style = el("style"); style.textContent = `
-        #torn-scriptlink{font:14px/1.45 system-ui,sans-serif;color:#eef4fa;position:relative;z-index:2147483000}
-        #torn-scriptlink *{box-sizing:border-box}#torn-scriptlink [hidden]{display:none!important}
-        #torn-scriptlink button,#torn-scriptlink input,#torn-scriptlink select,#torn-scriptlink textarea{font:inherit;color:#edf5ff;background:#172a3a;border:1px solid #496178;border-radius:7px;padding:9px;min-height:40px}
-        #torn-scriptlink button{cursor:pointer}#torn-scriptlink button:disabled{opacity:.55;cursor:wait}#torn-scriptlink button:hover{border-color:#75d8ca}
-        #torn-scriptlink :focus-visible{outline:2px solid #8fe9dc;outline-offset:2px}#torn-scriptlink a{color:#8ce8db;text-decoration:underline;padding:7px;display:inline-block}
-        #torn-scriptlink .sl-launch{position:fixed;right:12px;bottom:90px;background:#15584f;box-shadow:0 5px 20px #0006}
-        #torn-scriptlink .sl-panel{position:fixed;inset:4vh max(12px,calc((100vw - 1040px)/2));background:#0d1b27;border:1px solid #446176;border-radius:14px;box-shadow:0 15px 80px #000b;display:flex;flex-direction:column;padding:16px;gap:12px;max-height:92vh;overflow:hidden}
-        #torn-scriptlink .sl-head{display:flex;align-items:center;gap:10px}#torn-scriptlink .sl-head strong{font-size:20px;flex:1}#torn-scriptlink .sl-scroll{overflow:auto;min-height:0;padding:2px 5px 12px}
-        #torn-scriptlink .sl-nav,#torn-scriptlink .sl-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}#torn-scriptlink .sl-nav{max-height:136px;overflow:auto}
-        #torn-scriptlink .sl-active{background:#246558;border-color:#9ce9d8}#torn-scriptlink .sl-toolbar{display:flex;gap:8px;flex-wrap:wrap}#torn-scriptlink .sl-toolbar input{flex:1;min-width:150px}
-        #torn-scriptlink .sl-card{border:1px solid #324c63;background:#122534;border-radius:10px;padding:14px;margin:12px 0}#torn-scriptlink p{margin:8px 0}#torn-scriptlink h3{font-size:16px;margin:12px 0 8px}
-        #torn-scriptlink .sl-chip{font-size:12px;background:#284152;border-radius:99px;padding:4px 9px}#torn-scriptlink .sl-supported{background:#1f5946}#torn-scriptlink .sl-muted{color:#b3c5d5;font-size:12px}
-        #torn-scriptlink .sl-field{display:flex;flex-direction:column;gap:5px;margin:8px 0}#torn-scriptlink .sl-field span{font-size:12px;color:#bed1df}#torn-scriptlink .sl-field input[type=checkbox]{align-self:start;width:22px;min-height:22px}
-        #torn-scriptlink textarea{width:100%;min-height:90px}#torn-scriptlink pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;font-size:12px}
-        #torn-scriptlink .sl-error,#torn-scriptlink .sl-warning{color:#ffc6a1}#torn-scriptlink .sl-message{font-size:13px;margin:0}#torn-scriptlink .sl-conflicts{border:2px solid #f4b777;padding:10px}
-        @media(max-width:600px){#torn-scriptlink .sl-panel{inset:8px 6px;max-height:calc(100dvh - 16px);padding:10px}#torn-scriptlink .sl-head strong{font-size:17px}#torn-scriptlink .sl-nav{max-height:120px}#torn-scriptlink .sl-nav button{font-size:12px;padding:7px}#torn-scriptlink .sl-card{padding:11px}}
-        `; root.append(style);
-        const launch = button("🔗 ScriptLink", async () => {await reload(); panel.hidden = !panel.hidden; if (!panel.hidden) {renderList(); panel.querySelector(".sl-close").focus(); if (Date.now() - Date.parse(data.lastSync || 0) > 300000 || !data.lastSync) scheduleSync();}}); launch.className = "sl-launch";
-        panel = el("section", undefined, "sl-panel"); panel.hidden = true; panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "Torn ScriptLink");
-        const head = el("div", undefined, "sl-head"), close = el("button", "Close", "sl-close"); close.type = "button"; close.onclick = () => {panel.hidden = true; launch.focus();};
-        head.append(el("strong", "Torn ScriptLink"), el("span", "v" + APP_VERSION, "sl-muted"), button("Settings", () => {if(wd?.select())return;showSettings = !showSettings; settingsArea.hidden = !showSettings;}), close);
-        messageArea = el("p", "Sheets sync for your script lists. Installations remain under your control.", "sl-message"); messageArea.setAttribute("role", "status");
-        stats = el("p", "", "sl-muted");
-        const toolbar = el("div", undefined, "sl-toolbar"), find = textInput("", "Search names, tags and notes"); find.setAttribute("aria-label", "Search scripts"); find.oninput = () => {search = find.value.toLowerCase(); renderList();};
+        const style = el("style"); style.textContent = `#torn-scriptlink,#torn-scriptlink-settings{
+    --wd-bg:#080f17;--wd-card:#10212e;--wd-edge:#305062;--wd-ink:#ecf7ff;--wd-dim:#a9bfd0;
+    --wd-cyan:#75ebef;--wd-alert:#ffce80;--wd-pad:18px;
+    color-scheme:dark;color:var(--wd-ink);font:14px/1.5 system-ui,sans-serif;text-align:left;
+    overflow-wrap:anywhere;letter-spacing:normal;text-shadow:none}
+#torn-scriptlink{position:relative;isolation:isolate;z-index:2147483000}
+:is(#torn-scriptlink,#torn-scriptlink-settings) *{box-sizing:border-box;min-width:0}
+:is(#torn-scriptlink,#torn-scriptlink-settings) [hidden]{display:none!important}
+:is(#torn-scriptlink,#torn-scriptlink-settings) :is(button,input,select,textarea){
+    color:var(--wd-ink);text-shadow:none;border:1px solid var(--wd-edge);border-radius:7px;
+    min-height:40px;margin:0;max-width:100%;padding:8px 12px;font:500 14px/1.35 system-ui;
+    background:#08141e;box-shadow:none;text-transform:none;accent-color:var(--wd-cyan)}
+:is(#torn-scriptlink,#torn-scriptlink-settings) button,#wdc-host #torn-scriptlink-settings button{
+    display:inline-flex;align-items:center;justify-content:center;gap:5px;background:var(--wd-card);
+    cursor:pointer;touch-action:manipulation;white-space:normal;font:600 13px/1.35 system-ui;padding:8px 12px;border-radius:7px;min-height:40px}
+:is(#torn-scriptlink,#torn-scriptlink-settings) :disabled{opacity:.65;cursor:wait}
+:is(#torn-scriptlink,#torn-scriptlink-settings) button:hover{border-color:#5dd8df;color:var(--wd-cyan)}
+:is(#torn-scriptlink,#torn-scriptlink-settings) :focus-visible{outline:2px solid var(--wd-alert)!important;outline-offset:-2px}
+:is(#torn-scriptlink,#torn-scriptlink-settings) a{color:var(--wd-cyan);text-decoration:underline;text-underline-offset:3px}
+#torn-scriptlink .sl-launch{position:fixed;right:12px;bottom:max(84px,calc(76px + env(safe-area-inset-bottom)));
+    padding:8px 12px;color:var(--wd-cyan);background:#0c1926;box-shadow:0 5px 30px #0008;border-radius:10px}
+#torn-scriptlink .sl-panel{position:fixed;inset:0;margin:auto;display:flex;flex-direction:column;
+    width:min(930px,96vw);height:min(760px,92vh);height:min(760px,92dvh);overflow:hidden;
+    border:1px solid #3d6576;border-radius:16px;background:rgba(11,24,36,.97);padding:0;
+    box-shadow:0 22px 80px #0009,0 0 0 150vmax rgb(3 10 16/.53)}
+#torn-scriptlink .sl-body{display:flex;flex-direction:column;min-height:0;flex:auto;overflow:auto;overscroll-behavior:contain}
+#torn-scriptlink .sl-body>*{flex:none}
+#torn-scriptlink .sl-head,#torn-scriptlink .sl-row,#torn-scriptlink-settings .sl-row{display:flex;align-items:center;gap:10px;margin:0}
+#torn-scriptlink .sl-head{flex:none;padding:11px var(--wd-pad);background:#112532;border-bottom:1px solid var(--wd-edge)}
+#torn-scriptlink .sl-head strong{flex:1;font:650 19px/1.18 system-ui;letter-spacing:.01em}
+#torn-scriptlink .sl-signal{width:11px;height:21px;transform:skew(-17deg);border-inline:4px solid var(--wd-cyan)}
+#torn-scriptlink :is(.sl-version,.sl-count){font:600 12px/1.4 ui-monospace,monospace;letter-spacing:.06em;color:var(--wd-cyan)}
+#torn-scriptlink .sl-close{font-size:23px;min-width:40px;padding:0}
+#torn-scriptlink .sl-stats{padding:12px var(--wd-pad) 8px;display:flex;gap:5px 14px;align-items:center;flex-wrap:wrap;color:var(--wd-dim);font-size:13px}
+#torn-scriptlink .sl-stats span:first-child{font-weight:650;color:var(--wd-ink)}
+#torn-scriptlink .sl-stats span:nth-child(3){margin-left:auto}
+#torn-scriptlink .sl-toolbar,#torn-scriptlink .sl-nav,#torn-scriptlink .sl-filters{display:flex;align-items:center;gap:7px;padding:0 var(--wd-pad) 12px}
+#torn-scriptlink .sl-toolbar,#torn-scriptlink .sl-nav{overflow-x:auto;overscroll-behavior-x:contain;scrollbar-color:#426675 #0c1722;scrollbar-width:thin}
+#torn-scriptlink .sl-toolbar button,#torn-scriptlink .sl-nav button{flex:none;white-space:nowrap}
+#torn-scriptlink .sl-toolbar button:nth-child(4){margin-left:auto}
+#torn-scriptlink button.sl-primary,#torn-scriptlink-settings button.sl-primary,#wdc-host #torn-scriptlink-settings .sl-primary{
+    background:#174555;color:#a5f7fa;border-color:#509eaa}
+#torn-scriptlink .sl-nav{background:var(--wd-bg);padding:4px 10px 1px;gap:3px}
+#torn-scriptlink .sl-nav button{min-height:44px;background:none;border-color:transparent;border-radius:3px;color:#b1c8d7}
+#torn-scriptlink .sl-nav button[aria-pressed=true]{background:#173443;border-bottom:3px solid var(--wd-cyan);color:var(--wd-ink)}
+#torn-scriptlink .sl-nav button:hover{border-color:#5dd8df;color:var(--wd-cyan)}
+#torn-scriptlink .sl-filters{padding:12px var(--wd-pad) 6px;flex-wrap:wrap}
+#torn-scriptlink .sl-filters input{flex:1 1 180px}
+#torn-scriptlink .sl-filters select{min-width:148px}
+#torn-scriptlink .sl-filters .sl-count{padding:0 4px}
+#torn-scriptlink .sl-row,#torn-scriptlink-settings .sl-row{flex-wrap:wrap}
+#torn-scriptlink .sl-body .sl-scroll{flex:1 1 auto;min-height:150px;overflow:auto;overscroll-behavior:contain;
+    scrollbar-color:#446477 #0d1821;padding:0 var(--wd-pad) var(--wd-pad)}
+#torn-scriptlink .sl-card,#torn-scriptlink .sl-settings,#torn-scriptlink .sl-empty{border:1px solid #294451;background:#101f2c;
+    border-radius:9px;padding:13px 16px;margin:9px 0}
+#torn-scriptlink .sl-empty{background:linear-gradient(110deg,#17374a,#112431 70%);padding:22px}
+#torn-scriptlink .sl-cardhead strong{flex:1 1 200px;font:600 16px/1.35 system-ui;color:#edfaff}
+#torn-scriptlink .sl-cardhead a{display:inline-flex;align-items:center;min-height:36px;padding:0 3px}
+#torn-scriptlink .sl-cardhead{gap:5px 12px}
+#torn-scriptlink :is(p,h3),#torn-scriptlink-settings :is(p,h3){font:inherit;margin:5px 0;color:#bed3df}
+#torn-scriptlink h3,#torn-scriptlink-settings h3{font:650 17px/1.35 system-ui;color:var(--wd-ink);margin:4px 0}
+#torn-scriptlink .sl-chip,#torn-scriptlink-settings .sl-chip{display:inline-flex;color:#bed6e5;background:#173443;border:1px solid #2c5265;
+    border-radius:5px;font:600 12px/1.4 system-ui;padding:3px 8px}
+#torn-scriptlink .sl-supported,#torn-scriptlink-settings .sl-chip{color:var(--wd-cyan);background:#12303a;border-color:#366675}
+#torn-scriptlink .sl-muted,#torn-scriptlink-settings .sl-muted{color:var(--wd-dim);font-size:13px}
+#torn-scriptlink .sl-actions{border-top:1px solid #294451;margin-top:10px;padding-top:10px;gap:7px}
+#torn-scriptlink .sl-actions .sl-field,#torn-scriptlink .sl-package .sl-field{flex-flow:row wrap;align-items:center;gap:8px;margin:0 auto 0 0}
+#torn-scriptlink .sl-field,#torn-scriptlink-settings .sl-form .sl-field,#wdc-host #torn-scriptlink-settings .sl-form .sl-field{
+    display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:9px 0}
+#torn-scriptlink .sl-field span,#torn-scriptlink-settings .sl-field span{font-size:13px;color:#bed1df}
+#torn-scriptlink .sl-field:has(input[type=checkbox]),#torn-scriptlink-settings .sl-form label:last-child,#wdc-host #torn-scriptlink-settings .sl-form label:last-child{
+    flex-direction:row-reverse;align-items:center;justify-content:flex-end;flex-wrap:nowrap;min-height:40px;gap:9px;cursor:pointer}
+#torn-scriptlink .sl-field input[type=checkbox],#torn-scriptlink-settings .sl-field input[type=checkbox]{flex:none;width:20px;height:20px;min-height:20px;padding:0}
+#torn-scriptlink .sl-more{width:100%;margin-top:3px}
+#torn-scriptlink .sl-list{display:flow-root}
+#torn-scriptlink textarea{width:100%;min-height:90px;resize:vertical}
+#torn-scriptlink pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;font-size:12px;color:var(--wd-ink)}
+#torn-scriptlink .sl-message,#torn-scriptlink-settings .sl-settings-status{
+    font:13px/1.45 system-ui;color:#c5e1e9;background:#112934;border-left:3px solid #65d6d7;
+    margin:6px var(--wd-pad);padding:8px 12px;max-height:84px;overflow:auto}
+#torn-scriptlink-settings .sl-settings-status{margin:9px 0}
+#torn-scriptlink .sl-message:empty,#torn-scriptlink-settings .sl-settings-status:empty{display:none}
+#torn-scriptlink .sl-error,#torn-scriptlink .sl-warning,#torn-scriptlink-settings .sl-error,#torn-scriptlink-settings .sl-warn{color:var(--wd-alert);border-color:var(--wd-alert)}
+#torn-scriptlink .sl-conflicts{border:1px solid var(--wd-alert);border-radius:9px;padding:10px}
+#torn-scriptlink .sl-editor button,#torn-scriptlink .sl-import-preview button,#torn-scriptlink .sl-export button{margin:6px 7px 0 0}
+#torn-scriptlink-settings .sl-setting-title h3{flex:1}
+#torn-scriptlink-settings:not([data-wdc-panel]) .sl-open-list{display:none}
+#torn-scriptlink-settings .sl-connection-actions{gap:7px;margin-bottom:12px}
+#torn-scriptlink-settings .sl-debug{margin-top:12px;padding-top:12px;border-top:1px solid var(--wd-edge)}
+#torn-scriptlink-settings .sl-form .sl-field input:not([type=checkbox]){width:100%;font-size:16px;min-height:44px;padding:9px 11px}
+#torn-scriptlink-settings .sl-secret{display:block;width:100%}
+#torn-scriptlink-settings #torn-scriptlink-support-slot{margin-left:auto}
+@media(max-width:640px){
+    #torn-scriptlink,#torn-scriptlink-settings{--wd-pad:12px}
+    #torn-scriptlink .sl-panel{width:100%;height:100vh;height:100dvh;border:0;border-radius:0;
+        padding:max(0px,env(safe-area-inset-top)) 0 max(0px,env(safe-area-inset-bottom))}
+    #torn-scriptlink .sl-head{gap:7px;padding:8px var(--wd-pad)}
+    #torn-scriptlink .sl-head strong{font-size:16px}
+    #torn-scriptlink .sl-version{display:none}
+    #torn-scriptlink .sl-stats{font-size:12px;padding-top:8px;gap:3px 10px}
+    #torn-scriptlink .sl-stats span:nth-child(3){margin-left:0}
+    #torn-scriptlink .sl-filters{display:grid;grid-template-columns:1fr auto;padding-top:9px}
+    #torn-scriptlink .sl-filters input{grid-column:1 / -1;width:100%}
+    #torn-scriptlink .sl-filters select{min-width:0;width:100%}
+    #torn-scriptlink .sl-filters .sl-count{grid-column:2;grid-row:2}
+    #torn-scriptlink .sl-filters button{grid-column:1 / -1}
+    #torn-scriptlink .sl-toolbar{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;padding-bottom:8px}
+    #torn-scriptlink .sl-toolbar button{grid-column:span 2;padding:7px 3px;white-space:normal}
+    #torn-scriptlink .sl-toolbar button:nth-child(n+4){grid-column:span 3;margin-left:0}
+    #torn-scriptlink .sl-stats span:last-child{overflow-wrap:anywhere}
+    #torn-scriptlink .sl-card{padding:11px}
+    #torn-scriptlink .sl-cardhead strong{flex-basis:100%}
+    #torn-scriptlink .sl-actions .sl-field{width:100%;justify-content:space-between}
+    #torn-scriptlink :is(input,select,textarea),#wdc-host #torn-scriptlink-settings input{font-size:16px}
+    #torn-scriptlink button,#torn-scriptlink-settings button,#wdc-host #torn-scriptlink-settings button{min-height:44px;padding:8px 10px}
+    #torn-scriptlink-settings .sl-setting-title .sl-open-list{flex-basis:100%}
+    #torn-scriptlink-settings #torn-scriptlink-support-slot{margin-left:0}
+}
+@media(max-height:600px){
+    #torn-scriptlink .sl-body .sl-scroll{overflow:visible;flex:none;min-height:0}
+    #torn-scriptlink .sl-body{overscroll-behavior:contain}
+}
+`; root.append(style);
+        launch = button("🔗 ScriptLink",()=>openPanel()); launch.className = "sl-launch";
+        launch.setAttribute("aria-expanded","false");launch.setAttribute("aria-controls","sl-list-panel");
+        panel = el("section",undefined,"sl-panel"); panel.hidden = true;panel.id = "sl-list-panel";
+        panel.setAttribute("role","dialog");panel.setAttribute("aria-label","Torn ScriptLink");
+        const head = el("div",undefined,"sl-head"), close = el("button","×","sl-close");
+        close.type = "button";close.setAttribute("aria-label","Close ScriptLink");close.onclick = closePanel;
+        settingsButton = button("Settings",showLocalSettings);
+        settingsButton.setAttribute("aria-expanded","false");
+        head.append(el("span",undefined,"sl-signal"),el("strong","Torn ScriptLink"),el("span","v"+APP_VERSION,"sl-version"),settingsButton,close);
+        messageArea = el("p","","sl-message");messageArea.setAttribute("role","status");
+        stats = el("div",undefined,"sl-stats");
+        const toolbar = el("div",undefined,"sl-toolbar"), find = textInput("","Search names, tags and notes");
+        find.setAttribute("aria-label","Search scripts"); find.type = "search";
+        find.oninput = () => {
+            search = find.value.trim().toLowerCase();visibleLimit = 24;
+            if (typeof requestAnimationFrame !== "function") renderList();
+            else if (!frame) frame = requestAnimationFrame(()=>{frame=0;renderList();});
+        };
         searchInput = find;
-        const file = el("input"); file.type = "file"; file.multiple = true; file.accept = ".json,.js,.txt,.zip"; file.hidden = true;
-        file.onchange = () => {const files = Array.from(file.files || []); file.value = ""; if (files.length) void importSelectedFiles(files);};
-        const importButton = el("button", "Import"); importButton.type = "button";
-        // Open directly in the user's click handler. action() disables inputs,
-        // which would disable this file input before its native picker opens.
-        importButton.addEventListener("click", () => {if (!busy) file.click();});
-        toolbar.append(find, button("Sync now", sync), button("Add script", () => showEditor()), importButton, button("Backup my list", () => exportList(data.scripts, "My Torn scripts")), button("Export this view", () => exportList(filtered(), view === "Packages" ? packageFilter : view)), file);
-        nav = el("nav", undefined, "sl-nav"); nav.setAttribute("aria-label", "Script views");
-        for (const label of ["All", "My scripts", "Faction supported", "Packages", ...Core.categories]) nav.append(button(label, () => {view = label; renderList();}));
-        const filter = select(["All statuses", ...Core.statuses], statusFilter, value => {statusFilter = value; renderList();}); filter.setAttribute("aria-label", "Filter this device's status");
-        statusSelect = filter;
-        const scroller = el("div", undefined, "sl-scroll"); settingsArea = el("section"); settingsArea.hidden = true; listArea = el("section");
-        scroller.append(settingsArea, listArea); panel.append(head, messageArea, stats, toolbar, nav, filter, scroller); root.append(launch, panel); document.body.append(root);
-        renderSettings(); renderList();
-        wdJoin(()=>deckPanel(settingsArea),()=>config.credential?(privateStore?'configured':'session'):'missing');
-        const observer = new MutationObserver(() => {if (document.body && !root.isConnected) document.body.append(root); if (observedBody !== document.body) observe();});
+        const file = el("input");file.type = "file";file.multiple = true;file.accept = ".json,.js,.txt,.zip";file.hidden = true;
+        file.onchange = event => {
+            if (!event.isTrusted) return;
+            const files = Array.from(file.files || []);file.value = "";
+            if (files.length) void importSelectedFiles(files);
+        };
+        const importButton = el("button","Import");importButton.type = "button";
+        // The picker must open directly in the trusted click, before disabling inputs.
+        importButton.addEventListener("click",event=>{if (event.isTrusted && !busy) file.click();});
+        const syncNow = button("Sync now",sync);syncNow.className = "sl-primary";
+        toolbar.append(syncNow, button("Add script",()=>showEditor()), importButton,
+            button("Backup my list",()=>exportList(data.scripts,"My Torn scripts")),
+            button("Export this view",()=>exportList(filtered(),view === "Packages" ? packageFilter : view)),file);
+        nav = el("nav",undefined,"sl-nav");nav.setAttribute("aria-label","Script views");
+        for (const label of ["All","My scripts","Faction supported","Packages",...Core.categories]) {
+            const tab = button(label,()=>{view = label;visibleLimit = 24;renderList();tab.scrollIntoView?.({block:"nearest",inline:"nearest"});});
+            nav.append(tab);
+        }
+        statusSelect = select(["All statuses",...Core.statuses],statusFilter,value=>{statusFilter=value;visibleLimit=24;renderList();});
+        statusSelect.setAttribute("aria-label","Filter this device's status");
+        const filters = el("div",undefined,"sl-filters");
+        clearFilters = button("Clear filters",()=>resetFilters());clearFilters.hidden = true;
+        listCount = el("span","","sl-count");listCount.setAttribute("aria-live","polite");
+        filters.append(find,statusSelect,listCount,clearFilters);
+        settingsHome = el("div",undefined,"sl-scroll");
+        settingsArea = el("section",undefined,"sl-settings");settingsArea.id = "torn-scriptlink-settings";settingsArea.hidden = true;
+        listArea = el("section",undefined,"sl-list");
+        settingsHome.append(settingsArea,listArea);
+        const body = el("div",undefined,"sl-body");
+        body.append(stats,toolbar,nav,filters,messageArea,settingsHome);
+        panel.append(head,body);root.append(launch,panel);document.body.append(root);
+        renderSettings();joinDeck();
+        const observer = new MutationObserver(()=>{
+            if (disposed || !document.body) return;
+            if (!root.isConnected) document.body.append(root);
+            if (observedBody !== document.body) {
+                wd?.destroy();wd = null;joinDeck();observe();
+            }
+        });
         let observedBody;
-        function observe() {observer.disconnect(); observedBody = document.body; observer.observe(document.documentElement, {childList: true}); if (observedBody) observer.observe(observedBody, {childList: true});}
-        observe();
-        panel.addEventListener("keydown", e => {if (e.key === "Escape") {panel.hidden = true; launch.focus();}});
-        MyDebug.log({event: "Mounted", version: APP_VERSION, nativePDAStorage: !!nativeStorage, privateCredentialStore: privateStore});
+        function observe() {
+            observer.disconnect();observedBody = document.body;
+            observer.observe(document.documentElement,{childList:true});
+            if (observedBody) observer.observe(observedBody,{childList:true});
+        }
+        observe();dataListeners.push(()=>observer.disconnect());
+        panel.addEventListener("keydown",event=>{if (event.key==="Escape") {event.stopPropagation();closePanel();}});
+        MyDebug.log({event:"Mounted",version:APP_VERSION,nativePDAStorage:!!nativeStorage});
+    }
+    function listen(target,name,handler) {
+        target.addEventListener(name,handler);
+        dataListeners.push(()=>target.removeEventListener(name,handler));
+    }
+    function dispose() {
+        if (disposed) return;
+        disposed = true;
+        clearTimeout(syncTimer);abortRequest?.();
+        if (frame) cancelAnimationFrame(frame);
+        for (const remove of dataListeners.splice(0)) {try {remove();} catch (_) {}}
+        if (secretInput) secretInput.value = "";
+        config = emptyConfig();
+        wd?.destroy();wd = null;
+        const anchor = panel?.querySelector(".sl-export a");
+        if (anchor) URL.revokeObjectURL(anchor.href);
+        root?.remove();MyDebug.destroy();
+    }
+    function queueReload() {
+        if (disposed) return;
+        pendingReload = true;
+        if (busy) return;
+        pendingReload = false;
+        void action(async()=>{
+            const previous = profileEpoch;
+            await lockLocal(reload);
+            if (previous !== profileEpoch) clearViews();
+            else renderList();
+        });
+    }
+    function bindLifecycle() {
+        listen(document,"visibilitychange",()=>{
+            if (document.hidden) {clearTimeout(syncTimer);return;}
+            if (dirty() || !data.lastSync || Date.now()-Date.parse(data.lastSync)>300000) scheduleSync();
+        });
+        listen(window,"online",scheduleSync);
+        listen(window,"pagehide",event=>{if (!event.persisted) dispose();else clearTimeout(syncTimer);});
+        listen(window,"pageshow",event=>{if (event.persisted) {queueReload();scheduleSync();}});
+        if (useGM && typeof GM_addValueChangeListener === "function") {
+            for (const key of [CACHE_KEY,CONFIG_KEY]) {
+                try {
+                    const id = GM_addValueChangeListener(key,(_key,_prior,_value,remote)=>{
+                        if (disposed || !remote) return;
+                        if (key === CONFIG_KEY) staleConnection(); else queueReload();
+                    });
+                    if (typeof GM_removeValueChangeListener === "function") dataListeners.push(()=>GM_removeValueChangeListener(id));
+                } catch (_) { MyDebug.log({event:"Storage listener unavailable"},"WARN"); }
+            }
+        } else if (!nativeStorage && !useGM) {
+            listen(window,"storage",e=>{
+                if (e.key === CONFIG_KEY || e.key === null) staleConnection();
+                if (e.key === CACHE_KEY || e.key === null) queueReload();
+            });
+        }
     }
     async function start() {
+        let warning = "";
         try {
-            const saved = await localAdapter.get(CONFIG_KEY, {});
-            config = {endpoint: typeof saved.endpoint === "string" ? saved.endpoint : "", credential: privateStore && typeof saved.credential === "string" ? saved.credential : "", auto: saved.auto !== false};
-            await reload();
-            if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, {once: true}); else mount();
-            document.addEventListener("visibilitychange", () => {if (!document.hidden && (dirty() || !data.lastSync || Date.now() - Date.parse(data.lastSync) > 300000)) scheduleSync();});
-            window.addEventListener("online", scheduleSync);
-            if (typeof GM_addValueChangeListener === "function") GM_addValueChangeListener(CACHE_KEY, () => {if (!busy) void reload().then(renderList).catch(() => notify("Could not reload the saved list.", true));});
-            window.addEventListener("storage", e => {if (e.key === CACHE_KEY && !busy) void reload().then(renderList).catch(() => {});});
+            const [saved,cached] = await initialValues();
+            if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw Error();
+            if (saved.endpoint) endpoint(saved.endpoint);
+            if (privateStore && saved.credential && !credentialValid(saved.credential)) throw Error();
+            config = {endpoint:saved.endpoint || "",credential:privateStore && credentialValid(saved.credential) ? saved.credential : "",auto:saved.auto !== false};
+            data = normalizeCache(cached);
+            storageReady = true;
+        } catch (_) {
+            storageFailure = true;
+            config = emptyConfig();
+            warning = "Saved data could not be read. Check storage and your backup before editing. Automatic sync is paused.";
+            MyDebug.log({event:"Storage unavailable"},"ERROR");
+        }
+        function ready() {
+            mount();
+            if (disposed) return;
+            bindLifecycle();
+            if (warning) notify(warning,true);
+            else if (data.conflicts.length) notify("Review the saved conflicts in your list before syncing.",true);
+            else if (config.endpoint && !config.credential) notify("Enter this device’s credential in Settings to sync. Your local list is available.");
             scheduleSync();
-        } catch (e) {MyDebug.log({event: "Initialization failed", message: Core.scrub(e.message, 200)}, "ERROR"); mount(); notify("Saved data could not be loaded. Do not reset until you have checked your backup. " + Core.scrub(e.message, 160), true);}
+        }
+        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",ready,{once:true});
+        else ready();
     }
     void start();
 
@@ -1787,4 +2475,4 @@ function initializeModularDebugger(scriptNamespace) {
 }
 
 
-})(typeof GM_info !== "undefined" && GM_info && GM_info.script ? GM_info : {script: {name: "Torn ScriptLink"}, scriptHandler: "Unknown"});
+})(typeof GM_info !== "undefined" && GM_info && GM_info.script && typeof GM_info.script.name === "string" ? GM_info : {script: {name: "Torn ScriptLink"}, scriptHandler: "Unknown"});
